@@ -1,0 +1,22 @@
+{
+  "mode": "observe",
+  "protected_ports": [3389],
+  "log_level": "A",
+  "log_retention_days": 30,
+  "log_max_total_mib": 32,
+  "threshold_strikes": 5,
+  "strike_window_minutes": 10,
+  "debounce_seconds": 3,
+  "first_ban_hours": 24,
+  "second_ban_days": 7,
+  "max_ban_days": 90,
+  "recurrence_window_hours": 24,
+  "lockout_guard_minutes": 30,
+  "static_whitelist": [],
+  "ddns_whitelist_domains": [],
+  "ddns_refresh_seconds": 90,
+  "micro_delay_enabled": false,
+  "micro_delay_min_ms": 250,
+  "micro_delay_max_ms": 400,
+  "micro_delay_max_slots": 12
+}

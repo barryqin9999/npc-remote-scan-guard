@@ -1,0 +1,36 @@
+========================================================================
+ NPC-Guard 便携版快速部署说明（Windows x64 · 零依赖 · 默认精简日志）
+========================================================================
+
+【一、适用前提】
+- 适用于公网 NPS 服务端/端口无法改动、仅在内网 Windows 主机侧防御 RDP(3389) 扫描爆破的场景。
+- 需要 64 位 Windows（Win10/11/Server 2016+），无需安装 .NET / VC++ / WebView2。
+
+【二、方式 A：一键脚本安装（推荐）】
+1. 解压本压缩包到任意目录（例如 C:\nps）。
+2. 以管理员身份打开 PowerShell，进入解压目录并执行：
+   Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+   .\Install-NpcGuard.ps1 -InstallDir "C:\nps" -ServerAddr "你的NPS服务器IP:8024" -VKey "你的VKey"
+
+【三、方式 B：纯手动注册为系统服务】
+1. 编辑 nps_client\conf\npc.conf，填写你的 server_addr 和 vkey。
+2. 以管理员身份打开 CMD，依次执行：
+
+   (1) 扩容 RDP 事件日志至 16 MiB（防止高频扫描丢事件）：
+       wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:16777216
+
+   (2) 注册并启动 NpcGuard 系统服务：
+       C:\nps\nps_guard\npc-guard.exe service install
+       net start NpcGuard
+
+   (3) 注册并启动 Npc 系统服务（务必保留 -log_level=3 精简日志，防扫描日志暴涨）：
+       C:\nps\nps_client\npc.exe install -config=C:\nps\nps_client\conf\npc.conf -log_level=3
+       net start Npc
+
+3. 双击运行 C:\nps\nps_guard\npc-guard-ui.exe 打开图形控制台：
+   - 默认以 observe（观察模式）启动，日志默认 A 档（精简记录，30天/32MiB上限）。
+   - 建议先添加常用出口 IP 到白名单，验证无误后在控制台切换为 enforce（正式拦截模式）。
+
+【四、工作原理可视化】
+- 使用浏览器直接打开本目录（或 docs\）下的 architecture.html 即可查看动态交互原理图。
+========================================================================

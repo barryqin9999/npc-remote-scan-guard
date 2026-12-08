@@ -1,0 +1,216 @@
+# NPC-Guard — 面向 NPS 内网穿透的 Windows RDP 防扫描与自动封禁补丁系统
+
+> **纯内网侧零入侵部署 · 零第三方运行时依赖 · 双共享内存（MMF + SeqLock）微秒级拦截 · Fail-Open 永不断联**
+
+---
+
+## 一、前提条件与适用场景（请先阅读）
+
+本项目的核心设计初衷，是解决以下**受限运维场景**下的 Windows 远程桌面（RDP / 3389）公网防爆破问题：
+
+1. **公网 NPS 服务端与公网映射端口无法改动**
+   * 你无法修改或更换公网 VPS 上已经对外暴露的 RDP 映射端口（例如客户端、协作方或既有配置强绑定了原端口）；
+   * 你没有（或不希望动用）公网 VPS 的 `iptables` / `nftables` / `Fail2Ban` / 防火墙控制权限，也不希望重新编译或升级公网 `nps` 服务端；
+   * 由于流量经过 `nps → npc` 转发，内网 Windows 本机 RDP（`3389`）看到的来源 IP 永远是 `127.0.0.1`，导致 Windows 自带防火墙、第三方 RDP 防爆破软件（如 RDPGuard / EvlWatch）**完全无法识别攻击者的真实公网 IP**。
+2. **仅在内网受保护的 Windows 主机上部署**
+   * 仅需将内网的 `npc.exe` 替换为本项目的补丁版（兼容 **NPS v0.26.9** 协议，零改动公网服务端），并安装本地守护服务 `npc-guard.exe` 即可实现**真实公网 IP 精准归因 + 建连秒断拦截**。
+3. **系统与运行环境要求**
+   * **操作系统**：64 位 Windows（Windows 10 / 11 / Windows Server 2016+ x64）。
+   * **安装权限**：注册 Windows 系统服务及调整事件日志容量需要**本机管理员权限**。
+   * **零额外前置安装包**：`npc.exe`（Go 静态编译）、`npc-guard.exe`（C++ `/MT` 静态链接）、`npc-guard-ui.exe`（纯原生 Win32 + GDI + `/MT` 静态链接）均为单文件绿色程序，**无需安装 .NET、VC++ 运行库、WebView2、Electron 或 Qt**。
+
+---
+
+## 二、工作原理与交互式架构图
+
+> **交互式可视化工作原理图**：仓库内置了独立离线网页 [docs/architecture.html](docs/architecture.html)（下载或克隆仓库后，直接用浏览器双击打开，或开启 GitHub Pages 访问），支持一键切换演示 **① 已封禁 IP 秒断拦截**、**② 正常放行与端口登记**、**③ 爆破事件归因与自动封禁闭环** 三种动态数据流。
+
+### 1. 系统数据流总览
+
+```mermaid
+flowchart LR
+    A["外网访客 / 扫描器<br/>(真实公网 IP)"] -->|"TCP 握手"| B["公网 VPS (nps)<br/>透传 RemoteAddr"]
+    B -->|"nps_mux 隧道"| C["内网 npc.exe (补丁版)<br/>guardCheckLink()"]
+
+    C <-->|"只读查表 (SeqLock 二分)"| M1["共享内存<br/>BanSnapshot (256 KiB)"]
+    C -->|"命中封禁: src.Close()<br/>0 字节 FIN 秒断"| B
+    C -->|"未命中/白名单: Dial"| D["本机 RDP 服务 (:3389)<br/>看到 127.0.0.1:&lt;port&gt;"]
+    C -->|"放行时写入 local_port → 公网IP"| M2["共享内存<br/>ConnSlots (8 MiB)"]
+
+    D -->|"认证失败 Event 131/140<br/>Security 4625/4740"| E["Windows 事件日志<br/>(EvtSubscribe 实时推送)"]
+    E --> F["npc-guard.exe<br/>(C++ Windows 服务)"]
+    F -->|"按端口+QPC 反查真实 IP"| M2
+    F -->|"达阈值刷新封禁表"| M1
+    G["npc-guard-ui.exe / CLI<br/>(Named Pipe)"] <--> F
+```
+
+### 2. 拦截方式对比：DROP vs REJECT vs 当前方案
+
+| 拦截方式 | 网络表现 | 适用条件 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **防火墙 DROP**（静默丢包） | 丢弃 `SYN` 包，攻击者无回包直到超时 | 需控制公网 VPS 内核防火墙 | 在公网 VPS 不可改动的前提下无法实现 |
+| **防火墙 REJECT**（主动拒连） | 内核回 `TCP RST` / `ICMP Unreachable` | 需控制公网 VPS 传输层 | `nps` 已完成 `Accept()` 后无法回退到握手前 |
+| **当前方案：隧道层建连后秒断** | 公网 VPS 完成握手 → 内网 `npc.exe` 查共享内存命中封禁 → **不拨号 3389**，直接 `src.Close()` → 攻击者收到 **0 字节 + TCP FIN** | **仅需部署在内网 Windows 主机，零入侵公网 VPS** | 本机 RDP 完全收不到包（**0 日志、0 爆破压力、防账号锁定**）；可选开启 `micro_delay`（250~400ms 随机微延迟 Tarpit）拖慢扫描器 |
+
+### 3. 核心设计亮点
+
+1. **无锁零拷贝热路径**：`npc.exe` 直接读取 Windows 页文件共享内存 `BanSnapshot`（SeqLock 无锁读取 + 白名单 CIDR 匹配 + 有序封禁表二分查找 `O(log N)`），微秒级完成判定，不走网络、不查磁盘。
+2. **高并发端口复用精准归因**：放行连接时，`npc.exe` 将本机临时源端口、真实公网 IP 与 QPC 单调时间戳写入 `ConnSlots`（65536 端口 × 2 槽交替，防止短连接端口复用覆盖）；`npc-guard.exe` 实时订阅 `RdpCoreTS/Operational`（Event `131` / `140`）与 `Security`（Event `4625` / `4740`），通过 `ActivityID` 关联并反查还原真实公网 IP。
+3. **Fail-Open 绝对保活（永不把自己锁在门外）**：若 `npc-guard` 服务停止、崩溃、写锁异常或 10 秒心跳租约过期，`npc.exe` 自动**全部放行**，绝不会因守护进程故障导致合法管理员断连。
+4. **阶梯封禁 + 锁号保护 + 逃生舱**：默认 10 分钟内失败 5 次（3 秒去抖）即触发阶梯封禁（`24 小时 → 7 天 → 90 天`）；支持静态白名单与管理员私有 DDNS 动态白名单（带外自救逃生舱）。
+
+---
+
+## 三、极简目录结构与默认精简日志策略
+
+针对传统部署中目录杂乱及 `npc.log` 被扫描打爆（动辄生成数十个 13 MiB 日志文件）的痛点，本项目的新机器部署包**彻底去除了所有无关文件、历史日志与多余配置**，并默认采用**双层精简日志模式**：
+
+### 1. 干净的新机器部署结构（仅保留必要文件）
+
+```text
+C:\nps\                                 # 可自定义任意目录
+├── nps_client\
+│   ├── npc.exe                         # 补丁版 NPS v0.26.9 客户端
+│   └── conf\
+│       └── npc.conf                    # 仅保留核心 [common] 连接配置
+└── nps_guard\
+    ├── npc-guard.exe                   # 守护服务主程序 + CLI 工具
+    ├── npc-guard-ui.exe                # 桌面图形控制台（纯 Win32，免安装）
+    ├── npc-guard.json                  # 守护策略配置（默认精简日志 A 档）
+    └── scripts\
+        ├── Set-RdpCoreEventLogSize.ps1 # 扩容/还原 RdpCoreTS 事件日志
+        └── Uninstall-NpcGuard.ps1      # 一键干净卸载脚本
+```
+
+### 2. 默认精简记录方式（防止扫描日志暴涨）
+
+* **NPC 客户端精简日志（`-log_level=3`）**：原版 `npc` 默认日志级别为 `7`（Debug），每次外网扫描都会写入逐连接日志，极易在几天内写满数百 MB 磁盘。本项目的安装脚本与服务注册命令默认附带 **`-log_level=3`（仅记录 Error 及以上）**，彻底消除扫描导致的 `npc.log` 暴涨。
+* **NPC-Guard 精简日志（`"log_level": "A"`）**：默认仅记录封禁/解封、服务启停、配置重载与致命异常，并强制启用**30 天自动清理 + 32 MiB 总容量硬上限**。如需排障，可随时通过 UI 或 CLI 临时开启限时 15 分钟的 C 档诊断（到期自动回落 A 档）：
+  ```powershell
+  C:\nps\nps_guard\npc-guard.exe diag start --minutes 15 --json
+  ```
+
+---
+
+## 四、新电脑安装部署指南（两种方式任选）
+
+> **安全建议**：首次部署默认以 **`observe`（观察模式）** 启动——此时会正常记录和归因攻击 IP，但暂不拦截。建议观察确认合法连接无误、并按需添加管理员白名单后，再在 `npc-guard-ui.exe` 或 CLI 中一键切换为 **`enforce`（正式拦截模式）**。
+
+### 方式一：一键脚本自动安装（推荐）
+
+克隆本仓库或解压便携包后，**以管理员身份打开 PowerShell**，执行：
+
+```powershell
+Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
+
+# 方式 A：直接传入你的 NPS 服务器地址与 VKey，一步安装并启动服务
+.\scripts\Install-NpcGuard.ps1 `
+    -InstallDir "C:\nps" `
+    -ServerAddr "YOUR_NPS_SERVER_IP:8024" `
+    -VKey "YOUR_CLIENT_VKEY"
+
+# 方式 B：先安装目录与服务，稍后手动编辑 C:\nps\nps_client\conf\npc.conf
+.\scripts\Install-NpcGuard.ps1 -InstallDir "C:\nps"
+```
+
+脚本会自动完成以下全部工作：
+1. 仅复制最精简的运行文件到目标目录（默认 `C:\nps`）；
+2. 将 `RdpCoreTS/Operational` 事件日志容量扩容至 16 MiB（自动备份原值，防止高频扫描丢事件）；
+3. 注册并启动 **`NpcGuard`** Windows 系统服务；
+4. 以精简日志参数 **`-log_level=3`** 注册 **`Npc`** Windows 系统服务（若已填好 `server_addr` 与 `vkey` 则自动启动）。
+
+---
+
+### 方式二：直接解压绿色包 + 手动注册系统服务
+
+如果你直接下载解压了便携压缩包（`npc-guard-windows-x64-portable.zip`）到 `C:\nps`（或任意目录），请按以下 4 步完成配置与**系统服务注册**：
+
+#### 第 1 步：填写 NPS 连接配置
+用记事本打开 `C:\nps\nps_client\conf\npc.conf`，将 `server_addr` 和 `vkey` 改为你自己的 NPS 服务端信息：
+
+```ini
+[common]
+server_addr=YOUR_NPS_SERVER_IP:8024
+conn_type=tcp
+vkey=YOUR_CLIENT_VKEY
+auto_reconnection=true
+max_conn=200
+flow_limit=8000
+rate_limit=8000
+compress=true
+```
+
+#### 第 2 步：扩容 Windows RDP 事件日志（防高频扫描丢事件）
+**以管理员身份打开 CMD 或 PowerShell**，执行：
+
+```powershell
+wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:16777216
+```
+（或直接运行内置脚本：`powershell -ExecutionPolicy Bypass -File C:\nps\nps_guard\scripts\Set-RdpCoreEventLogSize.ps1 -Action Expand -TargetMiB 16`）
+
+#### 第 3 步：注册为 Windows 系统服务（关键步骤）
+
+在**管理员权限**终端中依次注册并启动两个系统服务：
+
+1. **注册并启动 `NpcGuard` 守护服务**：
+   ```cmd
+   C:\nps\nps_guard\npc-guard.exe service install
+   net start NpcGuard
+   ```
+   > `npc-guard.exe service install` 会自动将当前路径下的 `npc-guard.exe` 注册为开机自启（`SERVICE_AUTO_START`）的 `NpcGuard` 系统服务，并默认读取同目录的 `npc-guard.json`。
+
+2. **注册并启动 `Npc` 穿透客户端服务（启用精简日志 `-log_level=3`）**：
+   ```cmd
+   C:\nps\nps_client\npc.exe install -config=C:\nps\nps_client\conf\npc.conf -log_level=3
+   net start Npc
+   ```
+   > 务必保留 **`-log_level=3`** 参数，防止被公网扫描时 `npc.log` 体积暴涨。
+
+#### 第 4 步：打开桌面控制台并切换拦截模式
+直接双击运行 **`C:\nps\nps_guard\npc-guard-ui.exe`**（免安装、零依赖）：
+* 查看 **状态总览**，确认 `NpcGuard` 运行正常、连接计数正常；
+* 在 **白名单管理** 中按需添加固定出口 IP / CIDR 或管理员 DDNS 域名；
+* 确认无误后，点击切换为 **拦截模式（enforce）**（或命令行执行 `C:\nps\nps_guard\npc-guard.exe mode enforce --json`）。
+
+---
+
+## 五、常用日常运维命令与卸载
+
+### 1. CLI 运维速查
+
+```powershell
+$g = "C:\nps\nps_guard\npc-guard.exe"
+& $g status --json                    # 查看运行态、模式、内存与拦截统计
+& $g bans list --json                 # 查看当前活跃封禁名单
+& $g unban 203.0.113.20 --json        # 解封指定 IP 并清零失败计数
+& $g whitelist list --json            # 查看静态与 DDNS 白名单
+& $g whitelist add 1.2.3.4/32 --json  # 热添加静态白名单
+& $g mode observe --json              # 切回观察模式（不断现有 RDP）
+& $g mode enforce --json              # 切换为正式拦截模式（不断现有 RDP）
+& $g config reload --json             # 手动修改 npc-guard.json 后热加载
+```
+
+### 2. 干净卸载
+
+```powershell
+# 仅卸载 NpcGuard 服务（保留 Npc 服务与配置）
+.\scripts\Uninstall-NpcGuard.ps1 -InstallDir "C:\nps" -RestoreEventLogSize
+
+# 同时卸载 NpcGuard 与 Npc 两个系统服务
+.\scripts\Uninstall-NpcGuard.ps1 -InstallDir "C:\nps" -UninstallNpcService -RestoreEventLogSize
+```
+
+---
+
+## 六、从源码自行编译
+
+仓库包含全部源码与协议契约文档：
+
+* `src/npc-guard/`：C++20 Windows 守护服务与 CLI（运行 `.\src\npc-guard\build.ps1`，需安装 Visual Studio Build Tools C++ x64 工具链）。
+* `src/npc-guard-ui/`：C++20 纯原生 Win32 桌面控制台（运行 `.\src\npc-guard-ui\build.ps1`）。
+* `src/npc-patch/client/`：NPS v0.26.9 客户端补丁文件（`client.go`、`guard_windows.go`、`guard_stub.go`），覆盖到官方 `ehang-io/nps` v0.26.9 源码的 `client/` 目录后执行 `go build -ldflags="-s -w" ./cmd/npc` 即可编译补丁版 `npc.exe`。
+* `contracts/`：共享内存二进制布局契约（[MMF-Contract.md](contracts/MMF-Contract.md)、[mmf_contract.h](contracts/mmf_contract.h)）与 CLI 契约（[CLI-Contract.md](contracts/CLI-Contract.md)）。
+
+## 七、许可证
+
+本项目基于 [MIT License](LICENSE) 开源。`src/npc-patch/` 涉及的 NPS 上游代码遵循原项目许可协议。

@@ -1,0 +1,9 @@
+[common]
+server_addr=YOUR_NPS_SERVER_IP:8024
+conn_type=tcp
+vkey=YOUR_CLIENT_VKEY
+auto_reconnection=true
+max_conn=200
+flow_limit=8000
+rate_limit=8000
+compress=true

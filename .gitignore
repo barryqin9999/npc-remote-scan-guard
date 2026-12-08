@@ -1,0 +1,22 @@
+# Build outputs
+build/
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Runtime state & logs (never commit)
+**/logs/
+**/*.log
+**/state.json
+**/rdpcorets_maxsize.backup.json
+
+# Personal / real NPS client configs (keep .example templates)
+nps_client/conf/*.conf
+!config/*.example
+!bin/nps_client/conf/npc.conf
+
+# Release archives
+release/*.zip
