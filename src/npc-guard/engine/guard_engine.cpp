@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cwchar>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -47,6 +48,10 @@ bool IsBanActive(const BanRecord& ban, int64_t now_utc, uint64_t now_qpc) noexce
 bool IsLockoutActive(int64_t until_utc, uint64_t until_qpc,
                      int64_t now_utc, uint64_t now_qpc) noexcept {
     return until_utc > now_utc && until_qpc > now_qpc;
+}
+
+uint64_t QpcForMilliseconds(uint32_t milliseconds, uint64_t frequency) noexcept {
+    return (frequency / 1000) * milliseconds + (frequency % 1000) * milliseconds / 1000;
 }
 
 uint64_t QpcDeadline(uint64_t start, uint64_t seconds, uint64_t frequency) noexcept {
@@ -330,6 +335,11 @@ void GuardEngine::SetCallbacks(EngineEventCallback cb) {
 void GuardEngine::ApplyConfig(const GuardConfig& cfg) {
     const std::lock_guard lock(mu_);
     if (config_.ddns_whitelist_domains != cfg.ddns_whitelist_domains) ddns_wl_parsed_.clear();
+    if (config_.scan_guard_enabled != cfg.scan_guard_enabled) {
+        scan_pulses_.clear();
+        recent_short_conns_.clear();
+        recent_short_conn_order_.clear();
+    }
     config_ = cfg;
     RebuildWhitelistLocked();
     PublishSnapshotLocked(QueryUtcEpochSec(), QueryQpcNow());
@@ -338,6 +348,28 @@ void GuardEngine::ApplyConfig(const GuardConfig& cfg) {
 GuardConfig GuardEngine::GetConfig() const {
     const std::lock_guard lock(mu_);
     return config_;
+}
+
+void GuardEngine::SetConfigSaveCandidate(const GuardConfig* cfg) {
+    const std::lock_guard lock(mu_);
+    has_save_candidate_ = cfg != nullptr;
+    if (cfg) save_candidate_ = *cfg;
+}
+
+GuardConfig GuardEngine::GetConfigForSave() const {
+    const std::lock_guard lock(mu_);
+    return has_save_candidate_ ? save_candidate_ : config_;
+}
+
+void GuardEngine::ShutdownAndRevoke() {
+    const std::lock_guard lock(mu_);
+    shutting_down_ = true;
+    ban_writer_.PublishRevoked(QueryQpcNow());
+}
+
+void GuardEngine::PublishSnapshotNow() {
+    const std::lock_guard lock(mu_);
+    PublishSnapshotLocked(QueryUtcEpochSec(), QueryQpcNow());
 }
 
 bool GuardEngine::RestoreState(const PersistedState& state, int64_t now_utc, uint64_t now_qpc) {
@@ -398,9 +430,11 @@ bool GuardEngine::StartEventSubscriptions(bool disable_wevt, std::string& err_ou
     err_out.clear();
     if (disable_wevt) {
         StopEventSubscriptions();
+        StartScanTimer();
         return true;
     }
 
+    StartScanTimer();
     std::unique_lock lock(mu_);
     if (rdp_sub_ && sec_sub_ && wevt_next_retry_qpc_ == 0) return true;
     const auto previous_rdp = std::exchange(rdp_sub_, nullptr);
@@ -438,6 +472,11 @@ bool GuardEngine::StartEventSubscriptions(bool disable_wevt, std::string& err_ou
 
 void GuardEngine::StopEventSubscriptions() noexcept {
     const std::lock_guard lifecycle(subscription_mutex);
+    if (scan_timer_) {
+        ::SetThreadpoolTimer(scan_timer_, nullptr, 0, 0);
+        ::WaitForThreadpoolTimerCallbacks(scan_timer_, TRUE);
+        ::CloseThreadpoolTimer(std::exchange(scan_timer_, nullptr));
+    }
     std::unique_lock lock(mu_);
     wevt_disabled_ = true;
     wevt_retry_count_ = 0;
@@ -493,6 +532,26 @@ void GuardEngine::OnEvent140(const std::string& activity_id, uint64_t event_qpc,
             EmitLog(LogLevel::C, "insufficient_evidence", "RDP event " + std::to_string(record_id));
         }
         return;
+    }
+    TrackConnWriterLocked(conn_reader_.WriterStartQpc());
+    RemoveScanPulseLocked(attributed.visitor_ip, attributed.conn_generation);
+    const auto evidence = scan_ban_evidence_.find(attributed.visitor_ip);
+    if (evidence != scan_ban_evidence_.end()) {
+        auto& saved = evidence->second;
+        const auto removed = std::erase_if(saved.pulses, [&](const ScanPulse& pulse) {
+            return pulse.conn_generation == attributed.conn_generation;
+        });
+        const auto ban = bans_.find(attributed.visitor_ip);
+        if (removed && saved.pulses.size() < config_.scan_threshold_count && ban != bans_.end() &&
+            ban->second.banned_at_utc == saved.banned_at_utc && ban->second.expire_qpc == saved.expire_qpc) {
+            bans_.erase(ban);
+            if (saved.had_recurrence) recurrences_.insert_or_assign(attributed.visitor_ip, saved.previous_recurrence);
+            else recurrences_.erase(attributed.visitor_ip);
+            if (!saved.pulses.empty()) scan_pulses_.insert_or_assign(attributed.visitor_ip, saved.pulses);
+            scan_ban_evidence_.erase(evidence);
+            PublishSnapshotLocked(now_utc, QueryQpcNow());
+            NotifyDirty();
+        }
     }
     if (IsWhitelistedLocked(attributed.visitor_ip)) return;
     RecordStrikeLocked(attributed.visitor_ip, attributed.conn_generation, event_qpc, now_utc);
@@ -570,42 +629,191 @@ void GuardEngine::RecordStrikeLocked(const NormalizedIp& ip, uint64_t conn_gen,
     }
     if (strike.strike_qpcs.size() < config_.threshold_strikes) return;
 
+    const auto ban = ApplyBanLocked(ip, static_cast<uint32_t>(strike.strike_qpcs.size()),
+                                    config_.first_ban_hours * kSecondsPerHour, now_utc, event_qpc);
+    strikes_.erase(ip);
+    PublishSnapshotLocked(now_utc, event_qpc);
+    NotifyDirty();
+    EmitLog(LogLevel::A, ban.is_lockout_cooldown ? "lockout_guard_cooldown" : "ban",
+            FormatNormalizedIp(ip) + " level=" + std::to_string(ban.level) +
+            " strikes=" + std::to_string(ban.strike_count) + " seconds=" +
+            std::to_string(ban.expires_at_utc - now_utc));
+}
+
+BanRecord GuardEngine::ApplyBanLocked(const NormalizedIp& ip, uint32_t count, int64_t first_ban_seconds,
+                                      int64_t now_utc, uint64_t now_qpc) {
+    scan_ban_evidence_.erase(ip);
     BanRecord ban{};
     ban.ip = ip;
-    ban.strike_count = static_cast<uint32_t>(strike.strike_qpcs.size());
+    ban.strike_count = count;
     ban.banned_at_utc = now_utc;
-    int64_t duration = 0;
-    if (lockout_guard_until_utc_ > now_utc) {
-        // Use the remaining guard time when it is shorter than the nominal minimum.
+    int64_t duration = first_ban_seconds;
+    if (IsLockoutActive(lockout_guard_until_utc_, lockout_guard_until_qpc_, now_utc, now_qpc)) {
         duration = std::min<int64_t>(lockout_guard_until_utc_ - now_utc, 1800);
         ban.level = 0;
         ban.is_lockout_cooldown = true;
-    } else {
-        const auto recent = recurrences_.find(ip);
-        if (recent != recurrences_.end() && now_utc <= recent->second.window_until_utc) {
-            ban.level = recent->second.level;
-            if (ban.level < std::numeric_limits<uint32_t>::max()) ++ban.level;
-        }
-        if (ban.level == 1) duration = config_.first_ban_hours * kSecondsPerHour;
-        else if (ban.level == 2) duration = config_.second_ban_days * kSecondsPerDay;
-        else duration = config_.max_ban_days * kSecondsPerDay;
+    } else if (const auto recent = recurrences_.find(ip);
+               recent != recurrences_.end() && now_utc <= recent->second.window_until_utc) {
+        ban.level = recent->second.level;
+        if (ban.level < std::numeric_limits<uint32_t>::max()) ++ban.level;
+        if (ban.level == 2) duration = config_.second_ban_days * kSecondsPerDay;
+        else if (ban.level > 2) duration = config_.max_ban_days * kSecondsPerDay;
     }
     ban.expires_at_utc = now_utc + duration;
-    ban.expire_qpc = QpcDeadline(event_qpc, static_cast<uint64_t>(duration), qpc_freq_);
-    bans_.insert_or_assign(ip, ban);
+    ban.expire_qpc = QpcDeadline(now_qpc, static_cast<uint64_t>(duration), qpc_freq_);
     if (ban.is_lockout_cooldown) {
+        ban.expire_qpc = std::min(ban.expire_qpc, lockout_guard_until_qpc_);
         ++hourly_lockout_cooldowns_;
     } else {
         recurrences_.insert_or_assign(ip, RecurrenceRecord{ip, ban.level,
             ban.expires_at_utc + config_.recurrence_window_hours * kSecondsPerHour});
         ++hourly_bans_issued_;
     }
-    strikes_.erase(ip);
-    PublishSnapshotLocked(now_utc, event_qpc);
-    NotifyDirty();
-    EmitLog(LogLevel::A, ban.is_lockout_cooldown ? "lockout_guard_cooldown" : "ban",
-            FormatNormalizedIp(ip) + " level=" + std::to_string(ban.level) +
-            " strikes=" + std::to_string(ban.strike_count) + " seconds=" + std::to_string(duration));
+    bans_.insert_or_assign(ip, ban);
+    return ban;
+}
+
+void GuardEngine::TrackConnWriterLocked(uint64_t writer_start_qpc) {
+    if (writer_start_qpc == 0 || conn_writer_start_qpc_ == writer_start_qpc) return;
+    conn_writer_start_qpc_ = writer_start_qpc;
+    last_scan_seq_ = 0;
+    seen_conn_gens_.clear();
+    seen_conn_gen_order_.clear();
+    recent_short_conns_.clear();
+    recent_short_conn_order_.clear();
+    scan_pulses_.clear();
+    scan_ban_evidence_.clear();
+}
+
+void GuardEngine::RemoveScanPulseLocked(const NormalizedIp& ip, uint64_t conn_generation) {
+    const auto state = scan_pulses_.find(ip);
+    if (state == scan_pulses_.end()) return;
+    std::erase_if(state->second, [&](const ScanPulse& pulse) {
+        return pulse.conn_generation == conn_generation;
+    });
+    // The remaining deque is the debounce history, even when its newest pulse was removed.
+    if (state->second.empty()) scan_pulses_.erase(state);
+}
+
+void GuardEngine::StartScanTimer() {
+    if (scan_timer_) return;
+    scan_timer_ = ::CreateThreadpoolTimer(ScanTimerCallback, this, nullptr);
+    if (!scan_timer_) {
+        const auto error = ::GetLastError();
+        const std::lock_guard lock(mu_);
+        EmitLog(LogLevel::A, "scan_poll_timer", "500 ms scan timer unavailable (" + std::to_string(error) + ")");
+        return;
+    }
+    constexpr DWORD interval_ms = 500;
+    LARGE_INTEGER due{};
+    due.QuadPart = -static_cast<int64_t>(interval_ms) * 10000;
+    FILETIME deadline{due.LowPart, static_cast<DWORD>(due.HighPart)};
+    ::SetThreadpoolTimer(scan_timer_, &deadline, interval_ms, 0);
+}
+
+void CALLBACK GuardEngine::ScanTimerCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER) {
+    auto& engine = *static_cast<GuardEngine*>(context);
+    const std::lock_guard lock(engine.mu_);
+    if (!engine.config_.scan_guard_enabled || engine.degraded_read_only_) return;
+    const auto now_utc = QueryUtcEpochSec();
+    const auto now_qpc = QueryQpcNow();
+    if (engine.TickScanLocked(now_utc, now_qpc)) {
+        engine.PublishSnapshotLocked(now_utc, now_qpc, true);
+    }
+}
+
+bool GuardEngine::TickScanLocked(int64_t now_utc, uint64_t now_qpc) {
+    const uint64_t window_qpc = config_.scan_window_seconds * qpc_freq_;
+    const uint64_t oldest_qpc = now_qpc > window_qpc ? now_qpc - window_qpc : 0;
+    for (auto it = scan_pulses_.begin(); it != scan_pulses_.end();) {
+        auto& pulses = it->second;
+        while (!pulses.empty() && pulses.front().qpc < oldest_qpc) pulses.pop_front();
+        if (pulses.empty()) it = scan_pulses_.erase(it);
+        else ++it;
+    }
+
+    if (!conn_reader_.EnsureOpen()) return false;
+    if (!conn_reader_.IsShortRingAvailable()) {
+        if (!warned_short_ring_unavailable_) {
+            warned_short_ring_unavailable_ = true;
+            EmitLog(LogLevel::A, "short_conn_ring_unavailable", "ConnSlots has no compatible short-connection ring");
+        }
+        return false;
+    }
+
+    const uint64_t writer_start = conn_reader_.WriterStartQpc();
+    if (writer_start == 0) return false;
+    TrackConnWriterLocked(writer_start);
+    std::vector<ShortConnEvent> events;
+    uint64_t overflows = 0;
+    conn_reader_.DrainShortConnRing(last_scan_seq_, events, overflows);
+    if (writer_start != conn_reader_.WriterStartQpc()) {
+        last_scan_seq_ = 0;
+        return false;
+    }
+    short_conn_ring_overflows_ += overflows;
+    short_conn_total_ += events.size();
+    if (events.empty() || !config_.scan_guard_enabled || degraded_read_only_) return false;
+
+    const auto min_duration = QpcForMilliseconds(config_.scan_short_conn_max_ms, qpc_freq_);
+    std::set<NormalizedIp> long_sessions;
+    conn_reader_.CollectActiveLongSessionIps(now_qpc, min_duration, long_sessions);
+    if (writer_start != conn_reader_.WriterStartQpc()) return false;
+
+    const auto debounce = QpcForMilliseconds(config_.scan_debounce_ms, qpc_freq_);
+    bool banned = false;
+    for (const auto& event : events) {
+        const auto& ip = event.visitor_ip;
+        if (!IsPublicBannableIp(ip) || IsWhitelistedLocked(ip) || long_sessions.contains(ip) ||
+            event.conn_generation == 0 || seen_conn_gens_.contains(event.conn_generation) ||
+            recent_short_conns_.contains(event.conn_generation) ||
+            event.start_qpc == 0 || event.end_qpc < event.start_qpc ||
+            event.end_qpc < oldest_qpc || event.duration_ms >= config_.scan_short_conn_max_ms) continue;
+        const auto active_ban = bans_.find(ip);
+        if (active_ban != bans_.end() && IsBanActive(active_ban->second, now_utc, now_qpc)) continue;
+
+        auto& pulses = scan_pulses_[ip];
+        const auto next = std::lower_bound(pulses.begin(), pulses.end(), event.end_qpc,
+            [](const ScanPulse& pulse, uint64_t qpc) { return pulse.qpc < qpc; });
+        if ((next != pulses.end() && next->qpc - event.end_qpc < debounce) ||
+            (next != pulses.begin() && event.end_qpc - std::prev(next)->qpc < debounce)) continue;
+        pulses.insert(next, ScanPulse{event.end_qpc, event.conn_generation});
+        recent_short_conns_.emplace(event.conn_generation, RecentShortConn{ip, event.end_qpc});
+        recent_short_conn_order_.push_back(event.conn_generation);
+        if (recent_short_conn_order_.size() > kConnDedupCapacity) {
+            const uint64_t oldest = recent_short_conn_order_.front();
+            recent_short_conns_.erase(oldest);
+            recent_short_conn_order_.pop_front();
+        }
+
+        if (pulses.size() < config_.scan_threshold_count) continue;
+        const auto count = static_cast<uint32_t>(pulses.size());
+        auto contributing_pulses = pulses;
+        scan_pulses_.erase(ip);
+        if (config_.mode == GuardMode::Observe) {
+            ++scan_would_ban_total_;
+            EmitLog(LogLevel::A, "scan_observe_hit", FormatNormalizedIp(ip) + " pulses=" + std::to_string(count));
+            continue;
+        }
+        const auto first_ban_seconds = std::min(config_.scan_ban_hours * kSecondsPerHour,
+                                                config_.max_ban_days * kSecondsPerDay);
+        ScanBanEvidence evidence{};
+        evidence.pulses = std::move(contributing_pulses);
+        if (const auto prior = recurrences_.find(ip); prior != recurrences_.end()) {
+            evidence.had_recurrence = true;
+            evidence.previous_recurrence = prior->second;
+        }
+        const auto ban = ApplyBanLocked(ip, count, first_ban_seconds, now_utc, now_qpc);
+        evidence.banned_at_utc = ban.banned_at_utc;
+        evidence.expire_qpc = ban.expire_qpc;
+        scan_ban_evidence_.insert_or_assign(ip, std::move(evidence));
+        ++scan_bans_total_;
+        banned = true;
+        EmitLog(LogLevel::A, "scan_ban", FormatNormalizedIp(ip) + " level=" + std::to_string(ban.level) +
+                " pulses=" + std::to_string(count) + " seconds=" + std::to_string(ban.expires_at_utc - now_utc));
+    }
+    if (banned) NotifyDirty();
+    return banned;
 }
 
 void GuardEngine::ActivateLockoutGuardLocked(int64_t now_utc, uint64_t now_qpc, const std::string& reason) {
@@ -626,6 +834,7 @@ void GuardEngine::PruneExpiredLocked(int64_t now_utc, uint64_t now_qpc) {
     const bool bans_changed = std::erase_if(bans_, [now_utc, now_qpc](const auto& entry) {
         return !IsBanActive(entry.second, now_utc, now_qpc);
     }) != 0;
+    std::erase_if(scan_ban_evidence_, [this](const auto& entry) { return !bans_.contains(entry.first); });
     const bool recurrence_changed = std::erase_if(recurrences_, [now_utc](const auto& entry) {
         return entry.second.window_until_utc < now_utc;
     }) != 0;
@@ -656,6 +865,7 @@ void GuardEngine::Tick(int64_t now_utc, uint64_t now_qpc) {
     {
         const std::lock_guard lock(mu_);
         PruneExpiredLocked(now_utc, now_qpc);
+        TickScanLocked(now_utc, now_qpc);
         PublishSnapshotLocked(now_utc, now_qpc);
         if (wevt_disabled_ || wevt_next_retry_qpc_ == 0 || now_qpc < wevt_next_retry_qpc_) return;
     }
@@ -689,6 +899,12 @@ StatusSnapshot GuardEngine::GetStatus(int64_t now_utc, uint64_t now_qpc) const {
     status.npc_allowed_total = stats.allowed_total;
     status.npc_active_conns = stats.active_protected_conns;
     status.npc_peak_conns = stats.peak_protected_conns;
+    status.active_delay_slots = stats.active_delay_slots;
+    status.delay_slot_overflows = stats.delay_slot_overflows;
+    status.short_conn_total = short_conn_total_;
+    status.short_conn_ring_overflows = short_conn_ring_overflows_;
+    status.scan_bans_total = scan_bans_total_;
+    status.scan_would_ban_total = scan_would_ban_total_;
     status.events_131_total = events_131_total_;
     status.events_140_total = events_140_total_;
     status.events_4740_total = events_4740_total_;
@@ -713,6 +929,7 @@ std::vector<BanRecord> GuardEngine::ListActiveBans(int64_t now_utc, uint64_t now
 bool GuardEngine::UnbanIp(const NormalizedIp& ip, int64_t now_utc, uint64_t now_qpc) {
     const std::lock_guard lock(mu_);
     const bool removed = bans_.erase(ip) != 0;
+    scan_ban_evidence_.erase(ip);
     const bool reset_recurrence = recurrences_.erase(ip) != 0;
     strikes_.erase(ip);
     if (removed) {
@@ -865,8 +1082,8 @@ void GuardEngine::SetDegradedReadOnly(bool degraded) noexcept {
     if (degraded) ban_writer_.PublishRevoked(QueryQpcNow());
 }
 
-bool GuardEngine::PublishSnapshotLocked(int64_t now_utc, uint64_t now_qpc) {
-    if (!ban_writer_.IsInitialized()) return false;
+bool GuardEngine::PublishSnapshotLocked(int64_t now_utc, uint64_t now_qpc, bool skip_if_revoked) {
+    if (shutting_down_ || !ban_writer_.IsInitialized()) return false;
     if (degraded_read_only_) {
         ban_writer_.PublishRevoked(now_qpc);
         return true;
@@ -879,8 +1096,8 @@ bool GuardEngine::PublishSnapshotLocked(int64_t now_utc, uint64_t now_qpc) {
             if (active_bans.size() == NPC_GUARD_MAX_BANS) break;
         }
     }
-    return ban_writer_.Publish(config_.mode, IsLockoutActive(lockout_guard_until_utc_,
-        lockout_guard_until_qpc_, now_utc, now_qpc), now_qpc, merged_wl_, active_bans);
+    return ban_writer_.Publish(config_, IsLockoutActive(lockout_guard_until_utc_,
+        lockout_guard_until_qpc_, now_utc, now_qpc), now_qpc, merged_wl_, active_bans, skip_if_revoked);
 }
 
 void GuardEngine::EmitLog(LogLevel level, const std::string& category, const std::string& msg) const {

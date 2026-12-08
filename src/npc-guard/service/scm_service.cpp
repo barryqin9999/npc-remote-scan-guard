@@ -71,11 +71,11 @@ ExitCode RunDaemon(const std::wstring& input) {
         engine.ApplyConfig(next); logger.UpdatePolicy(next.log_level, next.log_retention_days, next.log_max_total_mib); ddns_refresh_now.store(true); return true;
     };
     auto save = [&](std::string& err) {
-        if (!SaveConfigAtomic(config_path, engine.GetConfig(), err)) return false;
+        if (!SaveConfigAtomic(config_path, engine.GetConfigForSave(), err)) return false;
         ddns_refresh_now.store(true); return true;
     };
     AdminPipeServer pipe(engine, logger, reload, save);
-    if (!pipe.Start(GetEnvW(L"NPC_GUARD_PIPE_SUFFIX"), IsEnvTruthy(L"NPC_GUARD_SANDBOX_MODE"), error)) { writer.PublishRevoked(QueryQpcNow()); engine.StopEventSubscriptions(); return ExitCode::RuntimeError; }
+    if (!pipe.Start(GetEnvW(L"NPC_GUARD_PIPE_SUFFIX"), IsEnvTruthy(L"NPC_GUARD_SANDBOX_MODE"), error)) { engine.ShutdownAndRevoke(); engine.StopEventSubscriptions(); return ExitCode::RuntimeError; }
     Report(SERVICE_RUNNING);
     ULONGLONG next_tick = 0, next_dns = 0, next_summary = GetTickCount64() + 3600000;
     while (WaitForSingleObject(stop_event, 1000) == WAIT_TIMEOUT) {
@@ -87,7 +87,7 @@ ExitCode RunDaemon(const std::wstring& input) {
         if (!current.ddns_whitelist_domains.empty() && (force_dns || now >= next_dns)) { std::vector<std::string> warnings; const auto entries = ResolveDdnsWhitelist(current.ddns_whitelist_domains, warnings); engine.UpdateDdnsWhitelist(entries, QueryUtcEpochSec(), QueryQpcNow()); for (const auto& warning : warnings) logger.Log(LogLevel::A, "ddns", warning); next_dns = now + static_cast<ULONGLONG>(current.ddns_refresh_seconds) * 1000; }
         if (now >= next_summary) { const auto summary = engine.DrainHourlySummary(); if (summary.bans_issued || summary.lockout_cooldowns || summary.skipped_ambiguous || summary.events_4625_enabled_user || summary.events_4740_total || !summary.top_unauth_ips.empty()) logger.Log(LogLevel::B, "summary", "bans=" + std::to_string(summary.bans_issued) + " cooldowns=" + std::to_string(summary.lockout_cooldowns) + " ambiguous=" + std::to_string(summary.skipped_ambiguous)); next_summary = now + 3600000; }
     }
-    writer.PublishRevoked(QueryQpcNow()); pipe.Stop(); engine.StopEventSubscriptions();
+    engine.ShutdownAndRevoke(); pipe.Stop(); engine.StopEventSubscriptions();
     return SaveStateAtomic(state_path, engine.ExportState(QueryUtcEpochSec()), error) ? ExitCode::Ok : ExitCode::RuntimeError;
 }
 void WINAPI ServiceMain(DWORD, wchar_t**) {

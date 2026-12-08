@@ -1,6 +1,6 @@
 # NPC-Guard — 面向 NPS 内网穿透的 Windows RDP 防扫描与自动封禁补丁系统
 
-> **纯内网侧零入侵部署 · 零第三方运行时依赖 · 双共享内存（MMF + SeqLock）微秒级拦截 · Fail-Open 永不断联**
+> **V4.1 · 纯内网侧零入侵部署 · 零第三方运行时依赖 · 双共享内存（MMF v2 + SeqLock）微秒级拦截 · 短连接扫描限流 + 微延迟 Tarpit 热下发 · Fail-Open 永不断联**
 
 ---
 
@@ -35,7 +35,7 @@ flowchart LR
     C <-->|"只读查表 (SeqLock 二分)"| M1["共享内存<br/>BanSnapshot (256 KiB)"]
     C -->|"命中封禁: src.Close()<br/>0 字节 FIN 秒断"| B
     C -->|"未命中/白名单: Dial"| D["本机 RDP 服务 (:3389)<br/>看到 127.0.0.1:&lt;port&gt;"]
-    C -->|"放行时写入 local_port → 公网IP"| M2["共享内存<br/>ConnSlots (8 MiB)"]
+    C -->|"放行时写入 local_port → 公网IP<br/>短连接关闭写入 ShortConnRing"| M2["共享内存 (MMF v2)<br/>ConnSlots + ShortConnRing (~8.06 MiB)"]
 
     D -->|"认证失败 Event 131/140<br/>Security 4625/4740"| E["Windows 事件日志<br/>(EvtSubscribe 实时推送)"]
     E --> F["npc-guard.exe<br/>(C++ Windows 服务)"]
@@ -54,10 +54,12 @@ flowchart LR
 
 ### 3. 核心设计亮点
 
-1. **无锁零拷贝热路径**：`npc.exe` 直接读取 Windows 页文件共享内存 `BanSnapshot`（SeqLock 无锁读取 + 白名单 CIDR 匹配 + 有序封禁表二分查找 `O(log N)`），微秒级完成判定，不走网络、不查磁盘。
+1. **无锁零拷贝热路径（MMF v2）**：`npc.exe` 直接读取 Windows 页文件共享内存 `BanSnapshot` v2（SeqLock 无锁读取 + 白名单 CIDR 匹配 + 有序封禁表二分查找 `O(log N)`），微秒级完成判定，不走网络、不查磁盘。
 2. **高并发端口复用精准归因**：放行连接时，`npc.exe` 将本机临时源端口、真实公网 IP 与 QPC 单调时间戳写入 `ConnSlots`（65536 端口 × 2 槽交替，防止短连接端口复用覆盖）；`npc-guard.exe` 实时订阅 `RdpCoreTS/Operational`（Event `131` / `140`）与 `Security`（Event `4625` / `4740`），通过 `ActivityID` 关联并反查还原真实公网 IP。
-3. **Fail-Open 绝对保活（永不把自己锁在门外）**：若 `npc-guard` 服务停止、崩溃、写锁异常或 10 秒心跳租约过期，`npc.exe` 自动**全部放行**，绝不会因守护进程故障导致合法管理员断连。
-4. **阶梯封禁 + 锁号保护 + 逃生舱**：默认 10 分钟内失败 5 次（3 秒去抖）即触发阶梯封禁（`24 小时 → 7 天 → 90 天`）；支持静态白名单与管理员私有 DDNS 动态白名单（带外自救逃生舱）。
+3. **短连接扫描限流（V4.1 新增，默认关闭按需热启）**：针对仅做 TCP 建连/Banner 探测而不触发 RDP Event 140 的纯扫描风暴，`npc.exe` 在连接关闭时通过 64 路分片锁向 `ShortConnRing`（1024 槽环形队列）发布短连接事件；`npc-guard.exe` 采用**五重防误封状态机**（静态/DDNS 白名单、活跃长会话豁免、`conn_generation` 跨 Event 140 去重与迟到撤回、250ms 防抖、Event 4740 锁号保护窗降级 ≤30 分钟冷却短封），默认阈值 `60s 内 ≥8 次 ≤3000ms 短连接` 触发 6 小时封禁。
+4. **微延迟 Tarpit 零重启热下发（V4.1 新增，默认关闭）**：通过 `BanSnapshot` v2 实时下发 `micro_delay_enabled` 及参数（默认 `250~400ms`、有界并发槽位上限 `12`），命中封禁时可零重启动态开启/关闭随机微延迟拖慢扫描器，满槽自动 `0ms` 秒断防资源耗尽。
+5. **Fail-Open 绝对保活（永不把自己锁在门外）**：若 `npc-guard` 服务停止、崩溃、写锁异常、契约版本不匹配或 10 秒心跳租约过期，`npc.exe` 自动**全部放行**，绝不会因守护进程故障导致合法管理员断连。
+6. **阶梯封禁 + 锁号保护 + 逃生舱**：默认 10 分钟内认证失败 5 次（3 秒去抖）即触发阶梯封禁（`24 小时 → 7 天 → 90 天`）；支持静态白名单与管理员私有 DDNS 动态白名单（带外自救逃生舱）。
 
 ---
 
@@ -170,7 +172,8 @@ wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:16
 直接双击运行 **`C:\nps\nps_guard\npc-guard-ui.exe`**（免安装、零依赖）：
 * 查看 **状态总览**，确认 `NpcGuard` 运行正常、连接计数正常；
 * 在 **白名单管理** 中按需添加固定出口 IP / CIDR 或管理员 DDNS 域名；
-* 确认无误后，点击切换为 **拦截模式（enforce）**（或命令行执行 `C:\nps\nps_guard\npc-guard.exe mode enforce --json`）。
+* 确认无误后，点击切换为 **拦截模式（enforce）**（或命令行执行 `C:\nps\nps_guard\npc-guard.exe mode enforce --json`）；
+* 如需启用 V4.1 的**短连接扫描限流**（`scan_guard_enabled`）或**微延迟 Tarpit**（`micro_delay_enabled`），可在观察确认无误后通过控制台“规则与诊断”页或修改 `npc-guard.json` 后执行 `config reload` 零重启热开启。
 
 ---
 

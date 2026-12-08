@@ -18,5 +18,11 @@
   "micro_delay_enabled": false,
   "micro_delay_min_ms": 250,
   "micro_delay_max_ms": 400,
-  "micro_delay_max_slots": 12
+  "micro_delay_max_slots": 12,
+  "scan_guard_enabled": false,
+  "scan_short_conn_max_ms": 3000,
+  "scan_window_seconds": 60,
+  "scan_threshold_count": 8,
+  "scan_debounce_ms": 250,
+  "scan_ban_hours": 6
 }

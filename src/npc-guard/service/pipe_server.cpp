@@ -136,14 +136,23 @@ PipeResponse AdminPipeServer::HandleRequest(const std::string& json) {
     const std::string cmd = StringField(json, "cmd"); const auto utc = QueryUtcEpochSec(); const auto qpc = QueryQpcNow();
     if (engine_.IsDegradedReadOnly() && (cmd == "mode" || cmd == "whitelist.add" || cmd == "whitelist.remove" || cmd == "config.update")) return Failure(ExitCode::DegradedReadOnly, "Read-only degraded mode");
     if (cmd == "status") {
-        const auto x = engine_.GetStatus(utc, qpc); std::ostringstream s;
+        const auto x = engine_.GetStatus(utc, qpc); const auto c = engine_.GetConfig(); std::ostringstream s;
         s << "{\"mode\":" << Quote(ModeToString(x.mode)) << ",\"uptime_sec\":" << x.uptime_sec << ",\"lockout_guard_active\":" << (x.lockout_guard_active ? "true" : "false")
           << ",\"lockout_guard_until_utc\":" << Quote(FormatUtcIso8601(x.lockout_guard_until_utc)) << ",\"active_bans\":" << x.active_bans << ",\"whitelist_count\":" << x.whitelist_count
           << ",\"mmf_ban_seq\":" << x.mmf_ban_seq << ",\"npc_pid\":" << x.npc_pid << ",\"npc_blocked_total\":" << x.npc_blocked_total << ",\"npc_allowed_total\":" << x.npc_allowed_total
           << ",\"npc_active_conns\":" << x.npc_active_conns << ",\"npc_peak_conns\":" << x.npc_peak_conns << ",\"events_131_total\":" << x.events_131_total
           << ",\"events_140_total\":" << x.events_140_total << ",\"events_4740_total\":" << x.events_4740_total << ",\"events_4625_enabled_user\":" << x.events_4625_enabled_user
           << ",\"skipped_ambiguous\":" << x.skipped_ambiguous << ",\"log_level\":" << Quote(LogLevelToString(x.log_level)) << ",\"diag_until_utc\":" << Quote(FormatUtcIso8601(x.diag_until_utc))
-          << ",\"private_commit_bytes\":" << x.private_commit_bytes << ",\"degraded_read_only\":" << (x.degraded_read_only ? "true" : "false") << '}'; return Success(s.str());
+          << ",\"private_commit_bytes\":" << x.private_commit_bytes << ",\"degraded_read_only\":" << (x.degraded_read_only ? "true" : "false")
+          << ",\"micro_delay_enabled\":" << (c.micro_delay_enabled ? "true" : "false")
+          << ",\"micro_delay_min_ms\":" << c.micro_delay_min_ms << ",\"micro_delay_max_ms\":" << c.micro_delay_max_ms
+          << ",\"micro_delay_max_slots\":" << c.micro_delay_max_slots << ",\"active_delay_slots\":" << x.active_delay_slots
+          << ",\"delay_slot_overflows\":" << x.delay_slot_overflows << ",\"scan_guard_enabled\":" << (c.scan_guard_enabled ? "true" : "false")
+          << ",\"scan_short_conn_max_ms\":" << c.scan_short_conn_max_ms << ",\"scan_window_seconds\":" << c.scan_window_seconds
+          << ",\"scan_threshold_count\":" << c.scan_threshold_count << ",\"scan_debounce_ms\":" << c.scan_debounce_ms
+          << ",\"scan_ban_hours\":" << c.scan_ban_hours << ",\"short_conn_total\":" << x.short_conn_total
+          << ",\"short_conn_ring_overflows\":" << x.short_conn_ring_overflows << ",\"scan_bans_total\":" << x.scan_bans_total
+          << ",\"scan_would_ban_total\":" << x.scan_would_ban_total << '}'; return Success(s.str());
     }
     if (cmd == "bans.list") {
         const auto bans = engine_.ListActiveBans(utc, qpc); std::ostringstream s; s << "{\"bans\":[";
@@ -166,19 +175,18 @@ PipeResponse AdminPipeServer::HandleRequest(const std::string& json) {
         GuardConfig next_cfg = engine_.GetConfig();
         const auto res = ValidateConfigJsonObject(args_obj, next_cfg);
         if (!res.valid) return Failure(ExitCode::InvalidArgsOrConfig, res.errors.empty() ? "Invalid config" : res.errors.front());
-        const GuardConfig prev_cfg = engine_.GetConfig();
-        engine_.ApplyConfig(next_cfg);
         std::string err;
-        if (on_save_cfg_ && !on_save_cfg_(err)) {
-            engine_.ApplyConfig(prev_cfg);
-            return Failure(ExitCode::RuntimeError, err);
-        }
+        engine_.SetConfigSaveCandidate(&next_cfg);
+        const bool saved = on_save_cfg_ && on_save_cfg_(err);
+        engine_.SetConfigSaveCandidate(nullptr);
+        if (!saved) return Failure(ExitCode::RuntimeError, err.empty() ? "Config save unavailable" : err);
+        engine_.ApplyConfig(next_cfg);
         const auto status_now = engine_.GetStatus(utc, qpc);
         logger_.UpdatePolicy(status_now.log_level, next_cfg.log_retention_days, next_cfg.log_max_total_mib);
-        engine_.Tick(utc, qpc);
+        engine_.PublishSnapshotNow();
         return Success(SerializeConfigJson(engine_.GetConfig()));
     }
-    if (cmd == "config.reload") { std::string err; if (!on_reload_ || !on_reload_(err)) return Failure(ExitCode::InvalidArgsOrConfig, err); const auto cfg = engine_.GetConfig(); return Success("{\"reloaded\":true,\"mode\":" + Quote(ModeToString(cfg.mode)) + ",\"log_level\":" + Quote(LogLevelToString(cfg.log_level)) + '}'); }
+    if (cmd == "config.reload") { std::string err; if (!on_reload_ || !on_reload_(err)) return Failure(ExitCode::InvalidArgsOrConfig, err); engine_.PublishSnapshotNow(); const auto cfg = engine_.GetConfig(); return Success("{\"reloaded\":true,\"mode\":" + Quote(ModeToString(cfg.mode)) + ",\"log_level\":" + Quote(LogLevelToString(cfg.log_level)) + '}'); }
     if (cmd == "diag.start") { auto minutes = NumberField<uint32_t>(json, "minutes"); LogLevel level{}; int64_t until = 0; if (minutes < 1 || minutes > 120 || !engine_.StartDiag(minutes, utc, level, until)) return Failure(ExitCode::InvalidArgsOrConfig, "Invalid minutes"); const auto cfg = engine_.GetConfig(); logger_.UpdatePolicy(level, cfg.log_retention_days, cfg.log_max_total_mib); return Success("{\"log_level\":" + Quote(LogLevelToString(level)) + ",\"diag_until_utc\":" + Quote(FormatUtcIso8601(until)) + '}'); }
     if (cmd == "diag.stop") { const auto level = engine_.StopDiag(); const auto cfg = engine_.GetConfig(); logger_.UpdatePolicy(level, cfg.log_retention_days, cfg.log_max_total_mib); return Success("{\"log_level\":" + Quote(LogLevelToString(level)) + '}'); }
     if (cmd == "test.inject" && sandbox_mode_) { const auto event = StringField(json, "event"); const auto id = StringField(json, "activity_id"); const auto record = NumberField<uint64_t>(json, "record_id"); const auto when = NumberField<int64_t>(json, "now_utc"); const auto tick = NumberField<uint64_t>(json, "event_qpc");

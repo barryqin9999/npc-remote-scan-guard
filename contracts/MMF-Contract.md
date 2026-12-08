@@ -1,44 +1,50 @@
-# NPC-Guard MMF 二进制协议契约（Step 1 定稿）
+# NPC-Guard MMF Binary Contract V4.1
 
-对应 C/C++ 权威头文件：[mmf_contract.h](file:///E:/ai学习/NPS防扫描补丁系统/contracts/mmf_contract.h)
+Authoritative layout: `contracts/mmf_contract.h`. Little-endian x64; all shared structures are cache-line aligned. Schema version is **2**.
 
-## 1. 共享对象命名与安全边界
-- 两块 MMF 均由系统页文件支撑（`CreateFileMappingW(INVALID_HANDLE_VALUE, ...)`，纯内存零磁盘落盘）。
-- 默认对象名：
-  - `Local\NpcGuardBanSnapshot`（固定 `262,144` 字节 = `256 KiB`）：`npc-guard` 单写 / `npc.exe` 只读。
-  - `Local\NpcGuardConnSlots`（固定 `8,388,672` 字节 = `64 B + 65536 × 2 × 64 B`，按需物理页提交）：`npc.exe` 单写 / `npc-guard` 只读。
-- 沙箱测试隔离：仅在显式设置环境变量 `NPC_GUARD_MMF_SUFFIX` 时附加后缀（生产服务不设置此变量）。
-- 生产 SDDL ACL：`D:P(A;;GA;;;SY)(A;;GA;;;BA)`（仅 `NT AUTHORITY\SYSTEM` 与 `BUILTIN\Administrators` 可访问）。
+## BanSnapshot
 
-## 2. SeqLock 无锁读写协议（防撕裂与写者崩溃恢复）
-### 2.1 `Local\NpcGuardBanSnapshot`
-- **写者（`npc-guard.exe`，单线程发布）**：
-  1. 若 `seq_lock` 为偶数，原子加 1 变为奇数（`release` 语义）。
-  2. 写入排序后的 `whitelist`（按 `(addr_family, ip, prefix_len)` 升序）和 `bans`（按 `(addr_family, ip)` 升序），更新 `flags`、`publish_qpc`、`lease_qpc`、`qpc_freq`、`whitelist_count`、`ban_count`。
-  3. 内存屏障（`release`）后将 `seq_lock` 原子加 1 变为偶数。
-  4. 正常运行时每 **10 秒** 至少刷新一次 `publish_qpc`；服务停止或故障退出时立即置位 `NPC_GUARD_FLAG_REVOKED` 并发布。
-- **读者（`npc.exe`，多线程只读热路径）**：
-  1. 最多重试 `4` 次（有界自旋）：
-     - 原子读取 `s1 = seq_lock`（`acquire`）。若 `s1` 为奇数则退让重试。
-     - 读取 `magic`、`schema_version`、`flags`、`publish_qpc`、`lease_qpc`、`qpc_freq`、`whitelist_count`、`ban_count`。
-     - 校验 `magic == 0x4E504742`、`schema_version == 1`、`!(flags & REVOKED)`、`flags & ENFORCE`、`now_qpc >= publish_qpc` 且 `(now_qpc - publish_qpc) <= lease_qpc`、`whitelist_count <= 512`、`ban_count <= 7680`。任意一项不满足则立即 **Fail-Open 放行**。
-     - 先查白名单（CIDR 前缀匹配），命中则标记 `allow`；否则在有序 `bans` 数组中二分查找 `(addr_family, ip)`，若命中且 `now_qpc < expire_qpc` 则标记 `block`。
-     - 内存屏障（`acquire`）后再次原子读取 `s2 = seq_lock`。若 `s1 == s2` 且均为偶数，本次读一致，采纳判定结果；否则重试。
-  2. 若 `4` 次重试均未得到一致偶数（例如写者写入途中崩溃停在奇数），立即 **Fail-Open 放行**。
+`Local\\NpcGuardBanSnapshot` is exactly 262,144 bytes (256 KiB), written by `npc-guard.exe`, read by `npc.exe`.
 
-### 2.2 `Local\NpcGuardConnSlots`
-- 端口 `p`（`0..65535`）对应两个交替槽位：`slot_idx = p * 2 + (gen_toggle & 1)`，每槽 64 字节（单缓存行对齐，消除伪共享）。
-- **写者（`npc.exe`）**：
-  - 拨通本机受保护端口（默认 `3389`）后，取本地 TCP 源端口 `p`，在两槽中选择较旧槽位（优先 `EMPTY` 或已 `CLOSED` 且 `end_qpc` 更早者）：
-    1. `seq_lock` 原子加 1（奇数）。
-    2. 写入 `conn_generation`（进程内单调递增 `>= 1`）、`start_qpc`、`end_qpc = 0`、`visitor_ip`、`addr_family`、`state = OPEN`、`target_port`。
-    3. `seq_lock` 原子加 1（偶数）。
-  - 连接关闭时，对该槽再次用 `seq_lock` 奇数→写入 `end_qpc` 与 `state = CLOSED`→偶数更新。
-- **读者（`npc-guard.exe`）**：
-  - 收到 `RdpCoreTS Event 140` 并经 `Event 131` 找到 `local_src_port = p` 后，分别用有界 SeqLock（最多 4 次重试）读取 `slots[p*2]` 和 `slots[p*2+1]`。
-  - 仅当两槽中**恰好有 1 个槽位**满足时间生命周期吻合（`start_qpc <= event_qpc` 且 `end_qpc == 0 || event_qpc <= end_qpc + tolerance_qpc`）且无端口复用歧义时，归因到该槽的 `visitor_ip` 与 `conn_generation`；否则记为 `insufficient_evidence` 跳过。
+### `NpcGuardBanSnapshotHeader` (64 bytes)
 
-## 3. IP 规范化规则
-- IPv4 映射地址 `::ffff:a.b.c.d` 一律还原为 `addr_family = 4`，`ip[0..3] = a,b,c,d`，`ip[4..15] = 0`。
-- 纯 IPv6 地址存为 `addr_family = 6`，`ip[0..15]` 为标准 16 字节网络字节序。
-- 回环（`127.0.0.0/8`、`::1`）、未指定地址、私网/链路本地地址不入封禁表。
+| Offset | Size | Field | Contract |
+|---:|---:|---|---|
+| 0 | 4 | `magic` | `0x4E504742` (`NPGB`) |
+| 4 | 2 | `schema_version` | `2` |
+| 6 | 2 | `flags` | bit 0 `ENFORCE`; bit 1 `REVOKED`; bit 2 `LOCKOUT_GUARD`; bit 3 `MICRO_DELAY`; bit 4 `SCAN_GUARD` |
+| 8 | 8 | `seq_lock` | even stable, odd write in progress |
+| 16 | 8 | `publish_qpc` | last healthy snapshot publish QPC |
+| 24 | 8 | `lease_qpc` | lease duration in QPC ticks (frequency × 60) |
+| 32 | 8 | `qpc_freq` | QPC frequency |
+| 40 | 4 | `whitelist_count` | maximum 512 |
+| 44 | 4 | `ban_count` | maximum 7,680 |
+| 48 | 4 | `whitelist_offset` | 64 |
+| 52 | 4 | `ban_offset` | 12,352 |
+| 56 | 2 | `micro_delay_min_ms` | 0–2,000; default 250 |
+| 58 | 2 | `micro_delay_max_ms` | 0–2,000; default 400; min ≤ max |
+| 60 | 2 | `micro_delay_max_slots` | 0–32; default 12 |
+| 62 | 2 | `scan_short_conn_max_ms` | 100–60,000; default 3,000 |
+
+Whitelist entries are 24 bytes (512 maximum); ban entries are 32 bytes (7,680 maximum). Their offsets are 64 and 12,352 respectively.
+
+## ConnSlots V2
+
+`Local\\NpcGuardConnSlots` is **8,454,272 bytes**. `NpcGuardConnSlotsHeader` and each `NpcGuardConnSlot` remain 64 bytes. The V1 region from offset 0 through 8,388,671 is unchanged: 64-byte header followed by 65,536 × 2 64-byte port slots.
+
+| Offset | Size | Region |
+|---:|---:|---|
+| 0 | 8,388,672 | V1 header and port-slot area, unchanged |
+| 8,388,672 | 64 | `NpcGuardShortConnRingHeader` |
+| 8,388,736 | 65,536 | `NpcGuardShortConnEntry[1024]`, 64 bytes each; ends at 8,454,271 |
+| — | 8,454,272 | Total mapping size |
+
+Ring header fields: `ring_magic` offset 0 = `0x4E505352` (`NPSR`); `ring_capacity` offset 4 = 1,024; `write_seq` offset 8; `total_pushed` offset 16; reserved bytes offset 24–63.
+
+Each entry is 64 bytes: `published_seq` offset 0, `conn_generation` 8, `start_qpc` 16, `end_qpc` 24, `visitor_ip[16]` 32, `addr_family` 48, `flags` 49, `target_port` 50, `local_port` 52, `duration_ms` 54, `reserved` 56.
+
+## Short-connection ring publication and compatibility
+
+The producer is MPSC. Producers reserve monotonically increasing tickets with atomic `write_seq`, then serialize access to the target ring slot using one of 64 shard locks (ticket/slot shard). After writing the complete payload, the producer release-publishes its ticket in `published_seq`. The consumer checks the expected sequence with acquire semantics before reading and validates the sequence again; unpublished, overwritten, or inconsistent entries are skipped without blocking. This published-sequence protocol prevents torn reads while allowing the consumer to continue.
+
+During V1/V2 rolling upgrades, the existing V1 port-slot area stays byte-for-byte compatible. A V4 guard detecting a V1 mapping or a mapping too short for the extension gracefully disables ring consumption and continues existing Event 131/140 protections. A V4 client requiring schema 2 treats a mismatched BanSnapshot as Fail-Open. Ring initialization/validation failures disable only ring-based scan detection (Fail-Open); they do not disable established protections.

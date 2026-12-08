@@ -97,6 +97,12 @@ struct GuardConfig {
     uint32_t micro_delay_min_ms = 250;
     uint32_t micro_delay_max_ms = 400;
     uint32_t micro_delay_max_slots = 12;
+    bool scan_guard_enabled = false;
+    uint32_t scan_short_conn_max_ms = 3000;
+    uint32_t scan_window_seconds = 60;
+    uint32_t scan_threshold_count = 8;
+    uint32_t scan_debounce_ms = 250;
+    uint32_t scan_ban_hours = 6;
 };
 
 struct BanRecord {
@@ -137,6 +143,12 @@ struct StatusSnapshot {
     int64_t diag_until_utc = 0;
     uint64_t private_commit_bytes = 0;
     bool degraded_read_only = false;
+    uint32_t active_delay_slots = 0;
+    uint32_t delay_slot_overflows = 0;
+    uint64_t short_conn_total = 0;
+    uint64_t short_conn_ring_overflows = 0;
+    uint64_t scan_bans_total = 0;
+    uint64_t scan_would_ban_total = 0;
 };
 
 struct PersistedState {

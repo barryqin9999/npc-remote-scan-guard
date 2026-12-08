@@ -24,6 +24,14 @@ std::wstring DefaultConfig() {
     return (pos == std::wstring::npos ? L"" : exe.substr(0, pos + 1)) + L"npc-guard.json";
 }
 std::string Quote(const std::string& text) { return "\"" + JsonEscape(text) + "\""; }
+std::string StatusValue(const std::string& response, const char* key) {
+    const auto pos = response.find(std::string("\"") + key + "\":");
+    if (pos == std::string::npos) return "?";
+    const auto start = response.find_first_not_of(" \t\r\n", pos + std::strlen(key) + 3);
+    if (start == std::string::npos) return "?";
+    const auto end = response.find_first_of(",} \t\r\n", start);
+    return response.substr(start, end - start);
+}
 std::string List(const std::vector<std::string>& items) {
     std::string out = "["; for (const auto& item : items) { if (out.size() > 1) out += ','; out += Quote(item); } return out + ']';
 }
@@ -88,6 +96,18 @@ int RunCliMain(int argc, wchar_t* argv[]) {
         return static_cast<int>(transport);
     }
     std::cout << response << '\n';
+    if (!json && cmd == "status" && response.find("\"ok\":true") != std::string::npos) {
+        const auto value = [&](const char* key) { return StatusValue(response, key); };
+        std::cout << "Micro-delay: ";
+        if (value("micro_delay_enabled") == "true") {
+            std::cout << "ON: " << value("micro_delay_min_ms") << '-' << value("micro_delay_max_ms")
+                      << "ms, slots " << value("active_delay_slots") << '/' << value("micro_delay_max_slots")
+                      << ", overflows " << value("delay_slot_overflows");
+        } else std::cout << "OFF";
+        std::cout << "\nScan guard: " << (value("scan_guard_enabled") == "true" ? "ON" : "OFF")
+                  << ", short connections " << value("short_conn_total") << ", ring overflows " << value("short_conn_ring_overflows")
+                  << ", bans " << value("scan_bans_total") << ", would ban " << value("scan_would_ban_total") << '\n';
+    }
     const auto code = response.find("\"code\"");
     if (code == std::string::npos) return static_cast<int>(ExitCode::RuntimeError);
     const auto colon = response.find(':', code + 6);

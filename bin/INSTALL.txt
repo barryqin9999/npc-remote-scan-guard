@@ -29,6 +29,7 @@
 
 3. 双击运行 C:\nps\nps_guard\npc-guard-ui.exe 打开图形控制台：
    - 默认以 observe（观察模式）启动，日志默认 A 档（精简记录，30天/32MiB上限）。
+   - V4.1 新增短连接扫描限流（scan_guard_enabled）与微延迟 Tarpit（micro_delay_enabled），默认关闭以保证安全上线，可随时零重启热开启。
    - 建议先添加常用出口 IP 到白名单，验证无误后在控制台切换为 enforce（正式拦截模式）。
 
 【四、工作原理可视化】

@@ -55,6 +55,19 @@ uint64_t CommitWrite(std::atomic_ref<uint64_t> seq, uint64_t odd) noexcept {
     return even;
 }
 
+// Volatile loads keep the payload copy between its two sequence loads.
+template <typename T>
+void CopySharedPayload(const T& source, T& destination) noexcept {
+    const auto* from = reinterpret_cast<const volatile unsigned char*>(&source);
+    auto* to = reinterpret_cast<unsigned char*>(&destination);
+    for (size_t i = sizeof(uint64_t); i < sizeof(T); ++i) to[i] = from[i];
+}
+
+const NpcGuardShortConnRingHeader& RingHeader(const void* view) noexcept {
+    const auto* bytes = static_cast<const unsigned char*>(view);
+    return *reinterpret_cast<const NpcGuardShortConnRingHeader*>(bytes + NPC_GUARD_SHORT_RING_HEADER_OFFSET);
+}
+
 bool MatchesEvent(const NpcGuardConnSlot& slot, uint64_t event_qpc,
                   uint64_t tolerance_qpc) noexcept {
     return slot.state != NPC_GUARD_CONN_EMPTY &&
@@ -110,7 +123,8 @@ bool BanSnapshotWriter::Initialize(const std::wstring& suffix, std::string& err_
         header.lease_qpc = qpc_freq_ * kLeaseSeconds;
         header.magic = NPC_GUARD_BAN_MAGIC;
     } else if (header.magic != NPC_GUARD_BAN_MAGIC ||
-               header.schema_version != NPC_GUARD_SCHEMA_VERSION ||
+               (header.schema_version != NPC_GUARD_SCHEMA_VERSION &&
+                header.schema_version != NPC_GUARD_SCHEMA_VERSION_V1) ||
                header.whitelist_offset != NPC_GUARD_WHITELIST_OFFSET ||
                header.ban_offset != NPC_GUARD_BAN_OFFSET) {
         Close();
@@ -130,9 +144,9 @@ void BanSnapshotWriter::Close() noexcept {
     last_seq_ = 0;
 }
 
-bool BanSnapshotWriter::Publish(GuardMode mode, bool lockout_guard_active,
+bool BanSnapshotWriter::Publish(const GuardConfig& config, bool lockout_guard_active,
                                 uint64_t now_qpc, const std::vector<CidrEntry>& whitelist,
-                                const std::vector<BanRecord>& bans) {
+                                const std::vector<BanRecord>& bans, bool skip_if_revoked) {
     if (!view_) return false;
 
     // Do the allocation and sorting before making the sequence odd.
@@ -151,6 +165,7 @@ bool BanSnapshotWriter::Publish(GuardMode mode, bool lockout_guard_active,
 
     const std::lock_guard lock(detail::ban_snapshot_mutex);
     auto& header = *static_cast<NpcGuardBanSnapshotHeader*>(view_);
+    if (skip_if_revoked && (header.flags & NPC_GUARD_FLAG_REVOKED) != 0) return false;
     auto* bytes = static_cast<unsigned char*>(view_);
     auto* whitelist_entries = reinterpret_cast<NpcGuardWhitelistEntry*>(bytes + NPC_GUARD_WHITELIST_OFFSET);
     auto* ban_entries = reinterpret_cast<NpcGuardBanEntry*>(bytes + NPC_GUARD_BAN_OFFSET);
@@ -173,8 +188,16 @@ bool BanSnapshotWriter::Publish(GuardMode mode, bool lockout_guard_active,
         entry.expire_qpc = ban.expire_qpc;
         ban_entries[i] = entry;
     }
-    header.flags = static_cast<uint16_t>((mode == GuardMode::Enforce ? NPC_GUARD_FLAG_ENFORCE : 0u) |
-                                       (lockout_guard_active ? NPC_GUARD_FLAG_LOCKOUT_GUARD : 0u));
+    header.schema_version = NPC_GUARD_SCHEMA_VERSION;
+    header.flags = static_cast<uint16_t>(
+        (config.mode == GuardMode::Enforce ? NPC_GUARD_FLAG_ENFORCE : 0u) |
+        (lockout_guard_active ? NPC_GUARD_FLAG_LOCKOUT_GUARD : 0u) |
+        (config.micro_delay_enabled ? NPC_GUARD_FLAG_MICRO_DELAY : 0u) |
+        (config.scan_guard_enabled ? NPC_GUARD_FLAG_SCAN_GUARD : 0u));
+    header.micro_delay_min_ms = static_cast<uint16_t>(config.micro_delay_min_ms);
+    header.micro_delay_max_ms = static_cast<uint16_t>(config.micro_delay_max_ms);
+    header.micro_delay_max_slots = static_cast<uint16_t>(config.micro_delay_max_slots);
+    header.scan_short_conn_max_ms = static_cast<uint16_t>(config.scan_short_conn_max_ms);
     header.publish_qpc = now_qpc;
     header.lease_qpc = qpc_freq_ * kLeaseSeconds;
     header.qpc_freq = qpc_freq_;
@@ -190,6 +213,7 @@ void BanSnapshotWriter::PublishRevoked(uint64_t now_qpc) noexcept {
     auto& header = *static_cast<NpcGuardBanSnapshotHeader*>(view_);
     std::atomic_ref<uint64_t> seq(header.seq_lock);
     const uint64_t odd = BeginWrite(seq);
+    header.schema_version = NPC_GUARD_SCHEMA_VERSION;
     header.flags = NPC_GUARD_FLAG_REVOKED;
     header.publish_qpc = now_qpc;
     header.ban_count = 0;
@@ -205,19 +229,26 @@ void ConnSlotsReader::SetSuffix(const std::wstring& suffix) {
 }
 
 bool ConnSlotsReader::EnsureOpen() {
-    if (view_) return true;
+    if (view_) {
+        const auto& header = *static_cast<const NpcGuardConnSlotsHeader*>(view_);
+        return ReadShared(header.magic) == NPC_GUARD_CONN_MAGIC;
+    }
     const std::wstring name = NPC_GUARD_CONN_MMF_NAME_W + suffix_;
     mapping_ = ::OpenFileMappingW(FILE_MAP_READ, FALSE, name.c_str());
     if (!mapping_) return false;
 
-    view_ = ::MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, NPC_GUARD_CONN_MMF_SIZE);
-    if (!view_) {
+    view_ = ::MapViewOfFile(mapping_, FILE_MAP_READ, 0, 0, 0);
+    MEMORY_BASIC_INFORMATION region{};
+    if (!view_ || !::VirtualQuery(view_, &region, sizeof(region)) ||
+        region.RegionSize < NPC_GUARD_CONN_MMF_SIZE_V1) {
         Close();
         return false;
     }
+    region_size_ = region.RegionSize;
     const auto& header = *static_cast<const NpcGuardConnSlotsHeader*>(view_);
     if (ReadShared(header.magic) != NPC_GUARD_CONN_MAGIC ||
-        header.schema_version != NPC_GUARD_SCHEMA_VERSION ||
+        (header.schema_version != NPC_GUARD_SCHEMA_VERSION &&
+         header.schema_version != NPC_GUARD_SCHEMA_VERSION_V1) ||
         header.slots_per_port != NPC_GUARD_SLOTS_PER_PORT ||
         header.slot_size != sizeof(NpcGuardConnSlot)) {
         Close();
@@ -231,23 +262,37 @@ void ConnSlotsReader::Close() noexcept {
     if (mapping_) ::CloseHandle(mapping_);
     view_ = nullptr;
     mapping_ = nullptr;
+    region_size_ = 0;
+}
+
+uint64_t ConnSlotsReader::WriterStartQpc() const noexcept {
+    if (!view_) return 0;
+    const auto& header = *static_cast<const NpcGuardConnSlotsHeader*>(view_);
+    if (ReadShared(header.magic) != NPC_GUARD_CONN_MAGIC) return 0;
+    return ReadShared(header.start_qpc);
+}
+
+bool ConnSlotsReader::IsShortRingAvailable() const noexcept {
+    if (!view_ || region_size_ < NPC_GUARD_CONN_MMF_SIZE) return false;
+    const auto& header = *static_cast<const NpcGuardConnSlotsHeader*>(view_);
+    if (ReadShared(header.magic) != NPC_GUARD_CONN_MAGIC ||
+        header.schema_version != NPC_GUARD_SCHEMA_VERSION) return false;
+    const auto& ring = RingHeader(view_);
+    return ReadShared(ring.ring_magic) == NPC_GUARD_SHORT_RING_MAGIC &&
+           ReadShared(ring.ring_capacity) == NPC_GUARD_SHORT_RING_CAPACITY;
 }
 
 bool ConnSlotsReader::ReadSlotSeqLock(uint32_t slot_index, NpcGuardConnSlot& out) const noexcept {
     const auto* bytes = static_cast<const unsigned char*>(view_);
     const auto* slots = reinterpret_cast<const NpcGuardConnSlot*>(bytes + NPC_GUARD_CONN_SLOTS_OFFSET);
     const auto& slot = slots[slot_index];
-    const auto* source = reinterpret_cast<const volatile unsigned char*>(&slot);
 
     for (unsigned attempt = 0; attempt < 4; ++attempt) {
         const uint64_t first = ReadShared(slot.seq_lock);
         if ((first & 1ULL) == 0) {
             NpcGuardConnSlot copy{};
             copy.seq_lock = first;
-            auto* destination = reinterpret_cast<unsigned char*>(&copy);
-            for (size_t i = sizeof(copy.seq_lock); i < sizeof(copy); ++i) {
-                destination[i] = source[i];
-            }
+            if (ReadShared(slot.state) != NPC_GUARD_CONN_EMPTY) CopySharedPayload(slot, copy);
             std::atomic_thread_fence(std::memory_order_acquire);
             const uint64_t second = ReadShared(slot.seq_lock);
             if (first == second && (second & 1ULL) == 0) {
@@ -265,10 +310,12 @@ AttributionResult ConnSlotsReader::LookupUnique(uint16_t local_src_port, uint64_
     out = {};
     if (!EnsureOpen()) return AttributionResult::NoConnMmf;
 
+    const uint64_t writer_start = WriterStartQpc();
     const uint32_t first_index = static_cast<uint32_t>(local_src_port) * NPC_GUARD_SLOTS_PER_PORT;
     NpcGuardConnSlot first{};
     NpcGuardConnSlot second{};
-    if (!ReadSlotSeqLock(first_index, first) || !ReadSlotSeqLock(first_index + 1, second)) {
+    if (!ReadSlotSeqLock(first_index, first) || !ReadSlotSeqLock(first_index + 1, second) ||
+        writer_start != WriterStartQpc()) {
         return AttributionResult::TornRead;
     }
     const bool first_matches = MatchesEvent(first, event_qpc, tolerance_qpc);
@@ -301,6 +348,86 @@ ConnSlotStats ConnSlotsReader::ReadStats() {
     stats.active_delay_slots = ReadShared(header.active_delay_slots);
     stats.delay_slot_overflows = ReadShared(header.delay_slot_overflows);
     return stats;
+}
+
+void ConnSlotsReader::DrainShortConnRing(uint64_t& last_scan_seq, std::vector<ShortConnEvent>& out,
+                                          uint64_t& overflow_delta) {
+    if (!EnsureOpen() || !IsShortRingAvailable()) return;
+    const uint64_t writer_start = WriterStartQpc();
+    if (writer_start == 0) return;
+    const uint64_t write_seq = ReadShared(RingHeader(view_).write_seq);
+    if (write_seq < last_scan_seq) last_scan_seq = 0;
+    if (write_seq == 0 || write_seq == last_scan_seq) return;
+
+    uint64_t cursor = last_scan_seq;
+    uint64_t lost = 0;
+    if (write_seq - cursor > NPC_GUARD_SHORT_RING_CAPACITY) {
+        lost = write_seq - cursor - NPC_GUARD_SHORT_RING_CAPACITY;
+        cursor = write_seq - NPC_GUARD_SHORT_RING_CAPACITY;
+    }
+    const auto* bytes = static_cast<const unsigned char*>(view_);
+    const auto* entries = reinterpret_cast<const NpcGuardShortConnEntry*>(bytes + NPC_GUARD_SHORT_RING_ENTRIES_OFFSET);
+    const size_t initial_size = out.size();
+    while (cursor < write_seq) {
+        const uint64_t seq = cursor + 1;
+        const auto& entry = entries[(seq - 1) & NPC_GUARD_SHORT_RING_MASK];
+        uint64_t pub = ReadShared(entry.published_seq);
+        // An older publication is also possible when the new writer has its
+        // ticket but has yet to acquire the shard and clear this slot.
+        for (unsigned attempt = 0; pub < seq && attempt < 4; ++attempt) {
+            _mm_pause();
+            pub = ReadShared(entry.published_seq);
+        }
+        if (pub < seq) break;
+        if (pub > seq) {
+            ++lost;
+        } else {
+            NpcGuardShortConnEntry copy{};
+            CopySharedPayload(entry, copy);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (ReadShared(entry.published_seq) == seq) {
+                ShortConnEvent event{};
+                event.conn_generation = copy.conn_generation;
+                event.start_qpc = copy.start_qpc;
+                event.end_qpc = copy.end_qpc;
+                event.visitor_ip.family = copy.addr_family;
+                std::copy_n(copy.visitor_ip, event.visitor_ip.bytes.size(), event.visitor_ip.bytes.begin());
+                event.target_port = copy.target_port;
+                event.local_port = copy.local_port;
+                event.duration_ms = copy.duration_ms;
+                out.push_back(event);
+            } else {
+                ++lost;
+            }
+        }
+        cursor = seq;
+    }
+    if (writer_start != WriterStartQpc()) {
+        out.resize(initial_size);
+        last_scan_seq = 0;
+        return;
+    }
+    last_scan_seq = cursor;
+    overflow_delta += lost;
+}
+
+void ConnSlotsReader::CollectActiveLongSessionIps(uint64_t now_qpc, uint64_t min_duration_qpc,
+                                                  std::set<NormalizedIp>& out) const {
+    if (!view_) return;
+    const auto& header = *static_cast<const NpcGuardConnSlotsHeader*>(view_);
+    const uint32_t active = ReadShared(header.active_protected_conns);
+    if (active == 0) return;
+    for (uint32_t i = 0; i < NPC_GUARD_PORT_COUNT * NPC_GUARD_SLOTS_PER_PORT; ++i) {
+        NpcGuardConnSlot slot{};
+        if (!ReadSlotSeqLock(i, slot) || slot.state != NPC_GUARD_CONN_OPEN) continue;
+        if (slot.start_qpc > 0 && now_qpc >= slot.start_qpc && now_qpc - slot.start_qpc >= min_duration_qpc &&
+            (slot.addr_family == NPC_GUARD_AF_IPV4 || slot.addr_family == NPC_GUARD_AF_IPV6)) {
+            NormalizedIp ip{};
+            ip.family = slot.addr_family;
+            std::copy_n(slot.visitor_ip, ip.bytes.size(), ip.bytes.begin());
+            out.insert(ip);
+        }
+    }
 }
 
 } // namespace npcguard

@@ -131,6 +131,12 @@ if (-not (Test-Path -LiteralPath $dstGuardJson)) {
             micro_delay_min_ms = 250
             micro_delay_max_ms = 400
             micro_delay_max_slots = 12
+            scan_guard_enabled = $false
+            scan_short_conn_max_ms = 3000
+            scan_window_seconds = 60
+            scan_threshold_count = 8
+            scan_debounce_ms = 250
+            scan_ban_hours = 6
         } | ConvertTo-Json -Depth 4
         [IO.File]::WriteAllText($dstGuardJson, $defaultCfg, (New-Object Text.UTF8Encoding($false)))
     }

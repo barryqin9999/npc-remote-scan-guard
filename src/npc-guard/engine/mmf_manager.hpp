@@ -2,6 +2,7 @@
 
 #include "../common/types.hpp"
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -27,6 +28,11 @@ struct AttributedConn {
     uint16_t target_port = 0;
 };
 
+struct ShortConnEvent : AttributedConn {
+    uint16_t local_port = 0;
+    uint16_t duration_ms = 0;
+};
+
 enum class AttributionResult : uint8_t {
     Matched = 0,
     NoConnMmf = 1,
@@ -49,11 +55,12 @@ public:
     void Close() noexcept;
 
     // Publishes sorted whitelist + bans under SeqLock with release semantics.
-    bool Publish(GuardMode mode,
+    bool Publish(const GuardConfig& config,
                  bool lockout_guard_active,
                  uint64_t now_qpc,
                  const std::vector<CidrEntry>& whitelist,
-                 const std::vector<BanRecord>& bans);
+                 const std::vector<BanRecord>& bans,
+                 bool skip_if_revoked = false);
 
     // Publishes immediate NPC_GUARD_FLAG_REVOKED so npc.exe fails open immediately.
     void PublishRevoked(uint64_t now_qpc) noexcept;
@@ -90,6 +97,12 @@ public:
 
     // Reads atomic counters from ConnSlotsHeader.
     ConnSlotStats ReadStats();
+    uint64_t WriterStartQpc() const noexcept;
+    bool IsShortRingAvailable() const noexcept;
+    void DrainShortConnRing(uint64_t& last_scan_seq, std::vector<ShortConnEvent>& out,
+                            uint64_t& overflow_delta);
+    void CollectActiveLongSessionIps(uint64_t now_qpc, uint64_t min_duration_qpc,
+                                    std::set<NormalizedIp>& out) const;
 
 private:
     bool ReadSlotSeqLock(uint32_t slot_index, NpcGuardConnSlot& out) const noexcept;
@@ -97,6 +110,7 @@ private:
     std::wstring suffix_;
     HANDLE mapping_ = nullptr;
     const void* view_ = nullptr;
+    size_t region_size_ = 0;
 };
 
 } // namespace npcguard

@@ -122,8 +122,15 @@ ConfigValidationResult ValidateConfigJsonObject(const std::string& text, GuardCo
     num("debounce_seconds", cfg.debounce_seconds, 0, 86400); num("first_ban_hours", cfg.first_ban_hours, 1, 876000);
     num("second_ban_days", cfg.second_ban_days, 1, 36500); num("max_ban_days", cfg.max_ban_days, 1, 36500);
     num("recurrence_window_hours", cfg.recurrence_window_hours, 1, 876000); num("lockout_guard_minutes", cfg.lockout_guard_minutes, 1, 525600);
-    num("ddns_refresh_seconds", cfg.ddns_refresh_seconds, 1, 31536000); num("micro_delay_min_ms", cfg.micro_delay_min_ms, 0, 60000);
-    num("micro_delay_max_ms", cfg.micro_delay_max_ms, 0, 60000); num("micro_delay_max_slots", cfg.micro_delay_max_slots, 0, 64);
+    num("ddns_refresh_seconds", cfg.ddns_refresh_seconds, 1, 31536000); num("micro_delay_min_ms", cfg.micro_delay_min_ms, 0, 2000);
+    num("micro_delay_max_ms", cfg.micro_delay_max_ms, 0, 2000); num("micro_delay_max_slots", cfg.micro_delay_max_slots, 0, 32);
+    num("scan_short_conn_max_ms", cfg.scan_short_conn_max_ms, 100, 60000);
+    num("scan_window_seconds", cfg.scan_window_seconds, 10, 3600);
+    num("scan_threshold_count", cfg.scan_threshold_count, 3, 200);
+    num("scan_debounce_ms", cfg.scan_debounce_ms, 0, 5000);
+    num("scan_ban_hours", cfg.scan_ban_hours, 1, 720);
+    if (static_cast<uint64_t>(cfg.scan_ban_hours) > static_cast<uint64_t>(cfg.max_ban_days) * 24) fail("scan_ban_hours");
+    if (auto p = Field(root, "scan_guard_enabled")) { if (p->kind != Json::Kind::Bool) fail("scan_guard_enabled"); else cfg.scan_guard_enabled = p->text == "true"; }
     if (cfg.micro_delay_min_ms > cfg.micro_delay_max_ms) fail("micro_delay_min_ms");
     if (auto p = Field(root, "micro_delay_enabled")) { if (p->kind != Json::Kind::Bool) fail("micro_delay_enabled"); else cfg.micro_delay_enabled = p->text == "true"; }
     if (auto p = Field(root, "static_whitelist")) { if (!ReadStrings(p, cfg.static_whitelist)) fail("static_whitelist"); else for (const auto& entry : cfg.static_whitelist) { CidrEntry cidr; if (!ParseCidr(entry, cidr)) fail("static_whitelist"); } }
@@ -152,7 +159,13 @@ std::string SerializeConfigJson(const GuardConfig& c) {
       << ",\"static_whitelist\":" << Strings(c.static_whitelist) << ",\"ddns_whitelist_domains\":" << Strings(c.ddns_whitelist_domains)
       << ",\"ddns_refresh_seconds\":" << c.ddns_refresh_seconds << ",\"micro_delay_enabled\":" << (c.micro_delay_enabled ? "true" : "false")
       << ",\"micro_delay_min_ms\":" << c.micro_delay_min_ms << ",\"micro_delay_max_ms\":" << c.micro_delay_max_ms
-      << ",\"micro_delay_max_slots\":" << c.micro_delay_max_slots << "}";
+      << ",\"micro_delay_max_slots\":" << c.micro_delay_max_slots
+      << ",\"scan_guard_enabled\":" << (c.scan_guard_enabled ? "true" : "false")
+      << ",\"scan_short_conn_max_ms\":" << c.scan_short_conn_max_ms
+      << ",\"scan_window_seconds\":" << c.scan_window_seconds
+      << ",\"scan_threshold_count\":" << c.scan_threshold_count
+      << ",\"scan_debounce_ms\":" << c.scan_debounce_ms
+      << ",\"scan_ban_hours\":" << c.scan_ban_hours << "}";
     return s.str();
 }
 

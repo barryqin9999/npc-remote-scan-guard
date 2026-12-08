@@ -92,18 +92,21 @@ struct StatusSnapshot {
     std::wstring events_4740_total;
     std::wstring events_4625_enabled_user;
     std::wstring skipped_ambiguous;
+    std::wstring micro_status, scan_status, scan_counts, scan_bans;
 };
 
-static const char* kConfigKeys[17] = {
+static const char* kConfigKeys[23] = {
     "log_level", "log_retention_days", "log_max_total_mib",
     "threshold_strikes", "strike_window_minutes", "debounce_seconds",
     "first_ban_hours", "second_ban_days", "max_ban_days",
     "recurrence_window_hours", "lockout_guard_minutes", "ddns_whitelist_domains",
     "ddns_refresh_seconds", "micro_delay_enabled", "micro_delay_min_ms",
-    "micro_delay_max_ms", "micro_delay_max_slots"
+    "micro_delay_max_ms", "micro_delay_max_slots",
+    "scan_guard_enabled", "scan_short_conn_max_ms", "scan_window_seconds",
+    "scan_threshold_count", "scan_debounce_ms", "scan_ban_hours"
 };
 
-static const wchar_t* kConfigLabels[17] = {
+static const wchar_t* kConfigLabels[23] = {
     L"日志档位 (A/B/C)", L"日志保留天数", L"日志最大总量 (MiB)",
     L"失败封禁阈值", L"失败计数窗口 (分钟)", L"去抖间隔 (秒)",
     L"首次封禁时长 (小时)", L"二次封禁时长 (天)", L"最长封禁时长 (天)",
@@ -126,8 +129,8 @@ static HWND g_ipedit = nullptr;
 static HWND g_whiteedit = nullptr;
 static HWND g_autoref = nullptr;
 static HWND g_diag = nullptr;
-static HWND g_fields[17]{};
-static HWND g_fieldLabels[17]{};
+static HWND g_fields[23]{};
+static HWND g_fieldLabels[23]{};
 static HWND g_elevateBtn = nullptr;
 static HWND g_p0Btns[3]{};      // refresh, observe, enforce
 static HWND g_p1Btns[3]{};      // unbansel, unban, refresh_bans
@@ -455,6 +458,10 @@ static void BindStatus(const Reply& r) {
         g_status.events_4740_total = JsonVal(d.get("events_4740_total"));
         g_status.events_4625_enabled_user = JsonVal(d.get("events_4625_enabled_user"));
         g_status.skipped_ambiguous = JsonVal(d.get("skipped_ambiguous"));
+        g_status.micro_status = (d.get("micro_delay_enabled").truth() ? L"ON " : L"OFF ") + JsonVal(d.get("micro_delay_min_ms")) + L"-" + JsonVal(d.get("micro_delay_max_ms")) + L"ms " + JsonVal(d.get("active_delay_slots")) + L"/" + JsonVal(d.get("micro_delay_max_slots")) + L" / " + JsonVal(d.get("delay_slot_overflows"));
+        g_status.scan_status = d.get("scan_guard_enabled").truth() ? L"ON" : L"OFF";
+        g_status.scan_counts = JsonVal(d.get("short_conn_total")) + L" / " + JsonVal(d.get("short_conn_ring_overflows"));
+        g_status.scan_bans = JsonVal(d.get("scan_bans_total")) + L" / " + JsonVal(d.get("scan_would_ban_total"));
     }
 
     if (g_elevateBtn) {
@@ -510,9 +517,9 @@ static void BindWhite(const Json& d) {
 }
 
 static void BindConfig(const Json& d) {
-    for (int i = 0; i < 17; ++i) {
+    for (int i = 0; i < 23; ++i) {
         const Json& v = d.get(kConfigKeys[i]);
-        if (i == 13) {
+        if ((i == 13 || i == 17)) {
             SendMessageW(g_fields[i], BM_SETCHECK, v.truth() ? BST_CHECKED : BST_UNCHECKED, 0);
         } else {
             std::wstring s;
@@ -562,10 +569,10 @@ static void PerformAction(const char* cmd, const std::string& a, const char* rel
 
 static std::string BuildConfigArgs() {
     std::string s = "{";
-    for (int i = 0; i < 17; ++i) {
+    for (int i = 0; i < 23; ++i) {
         if (i) s += ',';
         s += Json::quote(kConfigKeys[i]) + ":";
-        if (i == 13) {
+        if ((i == 13 || i == 17)) {
             s += (SendMessageW(g_fields[i], BM_GETCHECK, 0, 0) == BST_CHECKED) ? "true" : "false";
         } else if (i == 0) {
             s += Json::quote(narrow(TextOf(g_fields[i])));
@@ -696,17 +703,17 @@ static void LayoutAll() {
         const int gap = S(14);
         const int colW = (W - pad * 2 - gap) / 2;
         const int cardH = std::max(S(240), barY - pad - pad);
-        const int rowH = std::max(S(30), (cardH - S(52)) / 9);
+        const int rowH = std::max(S(30), (cardH - S(52)) / 12);
         const int labelW = S(168);
         const int inputW = std::max(S(110), colW - S(36) - labelW - S(8));
 
-        for (int i = 0; i < 17; ++i) {
-            int col = i / 9;
-            int row = i % 9;
+        for (int i = 0; i < 23; ++i) {
+            int col = i / 12;
+            int row = i % 12;
             int cx = pad + col * (colW + gap) + S(16);
             int cy = pad + S(42) + row * rowH;
             MoveWindow(g_fieldLabels[i], cx, cy + S(4), labelW, S(24), TRUE);
-            if (i == 13) {
+            if ((i == 13 || i == 17)) {
                 MoveWindow(g_fields[i], cx + labelW + S(6), cy + S(3), S(24), S(24), TRUE);
             } else {
                 MoveWindow(g_fields[i], cx + labelW + S(6), cy, inputW, S(28), TRUE);
@@ -1190,9 +1197,9 @@ static void InitUI() {
     g_p2Btns[1] = MakeButton(g_pages[2], L"移除选中", ID_REMOVE, BTN_DANGER);
 
     // Page 3: Rules & Diagnostics
-    for (int i = 0; i < 17; ++i) {
+    for (int i = 0; i < 23; ++i) {
         g_fieldLabels[i] = MakeCtrl(g_pages[3], L"STATIC", kConfigLabels[i], 0);
-        if (i == 13) {
+        if ((i == 13 || i == 17)) {
             g_fields[i] = MakeCtrl(g_pages[3], L"BUTTON", L"", BS_AUTOCHECKBOX | WS_TABSTOP);
         } else {
             g_fields[i] = MakeCtrl(g_pages[3], L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 0, 0, g_fontMono);
@@ -1245,7 +1252,7 @@ static LRESULT CALLBACK MainProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         case WM_GETMINMAXINFO: {
             auto* mm = reinterpret_cast<MINMAXINFO*>(l);
             mm->ptMinTrackSize.x = S(880);
-            mm->ptMinTrackSize.y = S(600);
+            mm->ptMinTrackSize.y = S(760);
             return 0;
         }
 
@@ -1499,7 +1506,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
 
     UINT initDpi = QueryDpi(nullptr);
     int winW = MulDiv(960, static_cast<int>(initDpi), 96);
-    int winH = MulDiv(660, static_cast<int>(initDpi), 96);
+    int winH = MulDiv(760, static_cast<int>(initDpi), 96);
 
     g_win = CreateWindowExW(
         0, wc.lpszClassName, L"NPC-Guard 管理控制台",

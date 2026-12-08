@@ -65,6 +65,10 @@ public:
 
     // Admin/CLI operations (thread-safe).
     StatusSnapshot GetStatus(int64_t now_utc, uint64_t now_qpc) const;
+    void PublishSnapshotNow();
+    void ShutdownAndRevoke();
+    void SetConfigSaveCandidate(const GuardConfig* cfg);
+    GuardConfig GetConfigForSave() const;
     std::vector<BanRecord> ListActiveBans(int64_t now_utc, uint64_t now_qpc);
     bool UnbanIp(const NormalizedIp& ip, int64_t now_utc, uint64_t now_qpc);
     GuardMode SetMode(GuardMode new_mode, int64_t now_utc, uint64_t now_qpc);
@@ -79,7 +83,7 @@ public:
     void SetDegradedReadOnly(bool degraded) noexcept;
 
     // Publish current snapshot immediately.
-    bool PublishSnapshotLocked(int64_t now_utc, uint64_t now_qpc);
+    bool PublishSnapshotLocked(int64_t now_utc, uint64_t now_qpc, bool skip_if_revoked = false);
 
 private:
     struct ActivityEntry {
@@ -94,6 +98,31 @@ private:
         bool has_debounce = false;
     };
 
+    struct ScanPulse {
+        uint64_t qpc;
+        uint64_t conn_generation;
+    };
+
+    struct ScanBanEvidence {
+        std::deque<ScanPulse> pulses;
+        RecurrenceRecord previous_recurrence{};
+        bool had_recurrence = false;
+        int64_t banned_at_utc = 0;
+        uint64_t expire_qpc = 0;
+    };
+
+    struct RecentShortConn {
+        NormalizedIp ip;
+        uint64_t pulse_qpc;
+    };
+
+    bool TickScanLocked(int64_t now_utc, uint64_t now_qpc);
+    void StartScanTimer();
+    static void CALLBACK ScanTimerCallback(PTP_CALLBACK_INSTANCE, PVOID context, PTP_TIMER);
+    void TrackConnWriterLocked(uint64_t writer_start_qpc);
+    void RemoveScanPulseLocked(const NormalizedIp& ip, uint64_t conn_generation);
+    BanRecord ApplyBanLocked(const NormalizedIp& ip, uint32_t count, int64_t first_ban_seconds,
+                             int64_t now_utc, uint64_t now_qpc);
     bool IsWhitelistedLocked(const NormalizedIp& ip) const noexcept;
     void RebuildWhitelistLocked();
     void PruneExpiredLocked(int64_t now_utc, uint64_t now_qpc);
@@ -112,6 +141,9 @@ private:
     mutable std::mutex mu_;
 
     GuardConfig config_{};
+    GuardConfig save_candidate_{};
+    bool has_save_candidate_ = false;
+    bool shutting_down_ = false;
     EngineEventCallback callbacks_{};
     uint64_t start_qpc_ = 0;
     uint64_t qpc_freq_ = 0;
@@ -132,6 +164,19 @@ private:
     std::map<NormalizedIp, StrikeState> strikes_;
     std::map<NormalizedIp, BanRecord> bans_;
     std::map<NormalizedIp, RecurrenceRecord> recurrences_;
+
+    std::map<NormalizedIp, std::deque<ScanPulse>> scan_pulses_;
+    std::map<NormalizedIp, ScanBanEvidence> scan_ban_evidence_;
+    std::deque<uint64_t> recent_short_conn_order_;
+    std::unordered_map<uint64_t, RecentShortConn> recent_short_conns_;
+    uint64_t conn_writer_start_qpc_ = 0;
+    uint64_t last_scan_seq_ = 0;
+    bool warned_short_ring_unavailable_ = false;
+    PTP_TIMER scan_timer_ = nullptr;
+    uint64_t short_conn_total_ = 0;
+    uint64_t short_conn_ring_overflows_ = 0;
+    uint64_t scan_bans_total_ = 0;
+    uint64_t scan_would_ban_total_ = 0;
 
     // Whitelists
     std::vector<CidrEntry> static_wl_parsed_;
