@@ -211,7 +211,14 @@ $g = "C:\nps\nps_guard\npc-guard.exe"
 
 * `src/npc-guard/`：C++20 Windows 守护服务与 CLI（运行 `.\src\npc-guard\build.ps1`，需安装 Visual Studio Build Tools C++ x64 工具链）。
 * `src/npc-guard-ui/`：C++20 纯原生 Win32 桌面控制台（运行 `.\src\npc-guard-ui\build.ps1`）。
-* `src/npc-patch/client/`：NPS v0.26.9 客户端补丁文件（`client.go`、`guard_windows.go`、`guard_stub.go`），覆盖到官方 `ehang-io/nps` v0.26.9 源码的 `client/` 目录后执行 `go build -ldflags="-s -w" ./cmd/npc` 即可编译补丁版 `npc.exe`。
+* `third_party/nps` + `src/npc-patch/`：通过 Git Submodule 固定上游 `ehang-io/nps` `v0.26.9`（`a8a0a1d`），并提供标准统一补丁 [nps-v0.26.9-guard.patch](src/npc-patch/nps-v0.26.9-guard.patch) 与一键构建脚本 [build-npc.ps1](src/npc-patch/build-npc.ps1)（同时保留 `src/npc-patch/client/` 下的完整源码文件以便查阅）。克隆仓库后直接运行：
+  ```powershell
+  # 拉取子模块（如克隆时未带 --recurse-submodules，build-npc.ps1 也会自动初始化）
+  git submodule update --init --depth 1 third_party/nps
+
+  # 自动复制干净的上游 v0.26.9 → git apply 打补丁 → go vet → 编译 build\npc.exe
+  .\src\npc-patch\build-npc.ps1
+  ```
 * `contracts/`：共享内存二进制布局契约（[MMF-Contract.md](contracts/MMF-Contract.md)、[mmf_contract.h](contracts/mmf_contract.h)）与 CLI 契约（[CLI-Contract.md](contracts/CLI-Contract.md)）。
 
 ## 七、许可证
