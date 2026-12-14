@@ -58,6 +58,30 @@
    * **SCM 崩溃自启**：`npc-guard.exe service install` 与 `Configure-NpcGuardRecovery.ps1` 自动配置 Windows 服务故障自动重启（`5s → 15s → 60s`，24h 重置计数，启用非零退出码触发）。
 6. **Fail-Open 绝对保活（永不把自己锁在门外）**：若 `npc-guard` 服务停止、崩溃、写锁异常、契约版本不匹配或 10 秒心跳租约过期，`npc.exe` 自动**全部放行**，绝不会因守护进程故障导致合法管理员断连；支持静态白名单与管理员私有 DDNS 动态白名单（带外自救逃生舱）。
 
+### 4. 桌面控制台图文预览（`npc-guard-ui.exe`）
+
+纯原生 Win32 单文件绿色程序，免安装、零运行时依赖，双击即可通过管理员 Named Pipe 实时管理 `NpcGuard` 服务：
+
+#### ① 状态总览
+实时展示运行模式、活跃封禁数、拦截/放行计数、内存占用（常驻仅 ~1.5~2.0 MiB）以及四道防线与 RDP 事件统计，支持一键切换观察/拦截模式。
+
+![状态总览](docs/screenshots/ui-overview.png)
+
+#### ② 活跃封禁名单
+直观查看当前被封公网 IP、复发升级等级（Lv.1 24h / Lv.2 7d / Lv.3 90d）、失败次数与到期时间，支持选中一键解封或手动输入 IP 解封（同步清空复发与慢速计数）。
+
+![活跃封禁名单](docs/screenshots/ui-bans.png)
+
+#### ③ 白名单管理
+支持静态 IP / CIDR 热添加与移除（实时写入共享内存生效，永不误封），右侧实时展示 DDNS 动态解析后的白名单地址。
+
+![白名单管理](docs/screenshots/ui-whitelist.png)
+
+#### ④ 规则配置与限时诊断
+图形化调整封禁阈值、时间窗口、微延迟 Tarpit 与短连接扫描限流参数，支持零重启保存热生效，以及一键开启 1~120 分钟 C 档诊断日志（到期自动回落精简 A 档）。
+
+![规则配置与限时诊断](docs/screenshots/ui-rules.png)
+
 ---
 
 ## 三、极简目录结构与默认精简日志策略
@@ -206,7 +230,7 @@ C:\nps\nps_guard\scripts\Confirm-GuardMode.cmd
 
 ---
 
-## 五、V4.3 核心配置项说明（`npc-guard.json`）
+## 五、核心配置项说明（`npc-guard.json`）
 
 完整模板见 [config/npc-guard.json.example](config/npc-guard.json.example)。默认模板始终保持 `mode = "observe"`、`static_whitelist = []`、`ddns_whitelist_domains = []`、`micro_delay_enabled = false`，确保首次上线安全可控。
 
