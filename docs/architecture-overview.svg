@@ -1,0 +1,183 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 840 960" width="840" height="960" role="img" aria-label="NPC-Guard V4.4 架构与工作原理图">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111a33" />
+      <stop offset="100%" stop-color="#0b1020" />
+    </linearGradient>
+    <linearGradient id="titleGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#e6eefc" />
+      <stop offset="100%" stop-color="#38bdf8" />
+    </linearGradient>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8" />
+    </marker>
+    <marker id="arr-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb7185" />
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#34d399" />
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fbbf24" />
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#a78bfa" />
+    </marker>
+    <marker id="arr-slate" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#94a3b8" />
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", "PingFang SC", sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    </style>
+  </defs>
+
+  <!-- Canvas Background -->
+  <rect x="0" y="0" width="840" height="960" rx="16" fill="url(#bgGrad)" />
+
+  <!-- Header -->
+  <text x="28" y="38" fill="url(#titleGrad)" font-size="22" font-weight="700">NPC-Guard V4.4 — IP 拦截与工作原理图</text>
+  <text x="28" y="60" fill="#93a4c7" font-size="13">纯内网侧零入侵部署 · 双共享内存 (MMF v2 + SeqLock) · 四道防线 · 正向会话防误封 · Fail-Open 保活</text>
+
+  <!-- Legend Pills -->
+  <g transform="translate(28, 74)">
+    <rect x="0" y="0" width="182" height="24" rx="12" fill="rgba(251,113,133,0.14)" stroke="#fb7185" stroke-width="1" />
+    <circle cx="14" cy="12" r="4" fill="#fb7185" />
+    <text x="24" y="16" fill="#ffd1d9" font-size="11.5" font-weight="600">① 命中封禁 · 0 字节秒断</text>
+
+    <rect x="194" y="0" width="182" height="24" rx="12" fill="rgba(52,211,153,0.14)" stroke="#34d399" stroke-width="1" />
+    <circle cx="208" cy="12" r="4" fill="#34d399" />
+    <text x="218" y="16" fill="#d1fae5" font-size="11.5" font-weight="600">② 正常放行 · 端口登记</text>
+
+    <rect x="388" y="0" width="194" height="24" rx="12" fill="rgba(251,191,36,0.14)" stroke="#fbbf24" stroke-width="1" />
+    <circle cx="402" cy="12" r="4" fill="#fbbf24" />
+    <text x="412" y="16" fill="#fef3c7" font-size="11.5" font-weight="600">③ 爆破/扫描归因 · 拉黑</text>
+
+    <rect x="594" y="0" width="190" height="24" rx="12" fill="rgba(167,139,250,0.14)" stroke="#a78bfa" stroke-width="1" />
+    <circle cx="608" cy="12" r="4" fill="#a78bfa" />
+    <text x="618" y="16" fill="#ede9fe" font-size="11.5" font-weight="600">④ 刷新封禁表 · 实时生效</text>
+  </g>
+
+  <!-- ==================== ZONE 1: PUBLIC INTERNET / VPS ==================== -->
+  <rect x="24" y="114" width="792" height="154" rx="14" fill="rgba(56,189,248,0.04)" stroke="#1e3a5f" stroke-dasharray="6 4" stroke-width="1.4" />
+  <text x="40" y="138" fill="#7dd3fc" font-size="13" font-weight="700">公网区域（Internet &amp; VPS · 无需改动公网服务端与防火墙）</text>
+
+  <!-- Node 1: External Client / Scanner -->
+  <rect x="44" y="152" width="246" height="98" rx="10" fill="#18233f" stroke="#fb7185" stroke-width="1.8" />
+  <text x="167" y="178" text-anchor="middle" fill="#ffe4e6" font-size="15" font-weight="700">外网访客 / 扫描器</text>
+  <text x="167" y="200" text-anchor="middle" fill="#93a4c7" font-size="12.5">携带真实公网 IP</text>
+  <text x="167" y="222" text-anchor="middle" fill="#fda4af" font-size="12" class="mono">x.x.x.x → VPS:RDP</text>
+  <text x="167" y="240" text-anchor="middle" fill="#93a4c7" font-size="11">被封时：握手后即收 0 字节 FIN</text>
+
+  <!-- Node 2: Public VPS (nps) -->
+  <rect x="470" y="152" width="326" height="98" rx="10" fill="#18233f" stroke="#38bdf8" stroke-width="1.8" />
+  <text x="633" y="178" text-anchor="middle" fill="#e0f2fe" font-size="15" font-weight="700">公网 VPS (nps 服务端)</text>
+  <text x="633" y="200" text-anchor="middle" fill="#93a4c7" font-size="12.5">1. 完成 TCP 三次握手（不改防火墙）</text>
+  <text x="633" y="220" text-anchor="middle" fill="#7dd3fc" font-size="12.5">2. 封装 RemoteAddr 透传至 nps_mux 隧道</text>
+  <text x="633" y="239" text-anchor="middle" fill="#93a4c7" font-size="11">兼容原版 NPS v0.26.9 协议</text>
+
+  <!-- Arrows: Client <-> VPS -->
+  <path d="M 290 186 L 464 186" stroke="#38bdf8" stroke-width="2.4" fill="none" marker-end="url(#arr-blue)" />
+  <text x="377" y="178" text-anchor="middle" fill="#7dd3fc" font-size="12" font-weight="600">TCP 握手</text>
+
+  <path d="M 470 218 L 296 218" stroke="#fb7185" stroke-width="2.2" stroke-dasharray="6 4" fill="none" marker-end="url(#arr-red)" />
+  <text x="377" y="236" text-anchor="middle" fill="#fda4af" font-size="11.5" font-weight="600">① 命中封禁: 0 字节 FIN 秒断</text>
+
+  <!-- ==================== ZONE 2: LOCAL WINDOWS HOST ==================== -->
+  <rect x="24" y="294" width="792" height="644" rx="14" fill="rgba(167,139,250,0.04)" stroke="#312e81" stroke-dasharray="6 4" stroke-width="1.4" />
+  <text x="316" y="318" fill="#c4b5fd" font-size="13" font-weight="700">内网 Windows 受保护主机（仅需在本机部署补丁与守护服务）</text>
+
+  <!-- Arrow: VPS -> npc.exe (Downward tunnel) -->
+  <path d="M 556 250 L 556 280 L 246 280 L 246 330" stroke="#38bdf8" stroke-width="2.6" fill="none" marker-end="url(#arr-blue)" />
+  <rect x="332" y="268" width="166" height="22" rx="6" fill="#0b1020" stroke="#1e3a5f" />
+  <text x="415" y="283" text-anchor="middle" fill="#7dd3fc" font-size="11.5" font-weight="600">nps_mux 隧道 (LinkInfo)</text>
+
+  <!-- Red return arrow: npc.exe -> VPS -->
+  <path d="M 184 336 L 184 264 L 516 264 L 516 256" stroke="#fb7185" stroke-width="2" stroke-dasharray="5 4" fill="none" marker-end="url(#arr-red)" />
+  <text x="128" y="284" text-anchor="middle" fill="#fda4af" font-size="11" font-weight="600">① src.Close()</text>
+
+  <!-- Node 3: npc.exe (Patched) -->
+  <rect x="44" y="336" width="424" height="122" rx="10" fill="#18233f" stroke="#38bdf8" stroke-width="2" />
+  <text x="256" y="362" text-anchor="middle" fill="#e0f2fe" font-size="15.5" font-weight="700">npc.exe（补丁版 Go 客户端）</text>
+  <text x="256" y="382" text-anchor="middle" fill="#93a4c7" font-size="12" class="mono">client.go: handleChan() → guardCheckLink()</text>
+  <rect x="62" y="394" width="388" height="50" rx="6" fill="rgba(11,16,32,0.8)" stroke="#263559" />
+  <text x="256" y="414" text-anchor="middle" fill="#34d399" font-size="12" class="mono">② 未命中 / 白名单 → Dial 127.0.0.1:3389</text>
+  <text x="256" y="434" text-anchor="middle" fill="#fb7185" font-size="12" class="mono">① 命中封禁 → 不拨号 3389，直接 src.Close() 秒断</text>
+
+  <!-- Node 4: Local RDP 3389 -->
+  <rect x="540" y="336" width="256" height="122" rx="10" fill="#18233f" stroke="#34d399" stroke-width="1.8" />
+  <text x="668" y="364" text-anchor="middle" fill="#d1fae5" font-size="15.5" font-weight="700">本机 RDP 服务 (:3389)</text>
+  <text x="668" y="388" text-anchor="middle" fill="#93a4c7" font-size="12">看到来源地址永远是</text>
+  <text x="668" y="408" text-anchor="middle" fill="#6ee7b7" font-size="12.5" class="mono">127.0.0.1:&lt;local_port&gt;</text>
+  <text x="668" y="436" text-anchor="middle" fill="#fbbf24" font-size="12" font-weight="600">被拦截时完全无感知 · 0 日志</text>
+
+  <!-- Arrow: npc.exe -> RDP -->
+  <path d="M 468 396 L 534 396" stroke="#34d399" stroke-width="2.6" fill="none" marker-end="url(#arr-green)" />
+  <text x="501" y="386" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="600">② 放行</text>
+
+  <!-- ==================== SHARED MEMORY SUB-ZONE ==================== -->
+  <rect x="44" y="492" width="752" height="124" rx="12" fill="rgba(34,211,238,0.06)" stroke="#164e63" stroke-width="1.4" />
+  <text x="60" y="514" fill="#67e8f9" font-size="12.5" font-weight="700">Windows 页文件共享内存（MMF v2 · 零磁盘）</text>
+
+  <!-- Node 5: BanSnapshot -->
+  <rect x="62" y="528" width="332" height="74" rx="8" fill="#102138" stroke="#fb7185" stroke-width="1.6" />
+  <text x="228" y="550" text-anchor="middle" fill="#ffe4e6" font-size="13.5" font-weight="700" class="mono">Local\NpcGuardBanSnapshot</text>
+  <text x="228" y="570" text-anchor="middle" fill="#93a4c7" font-size="12">256 KiB · 白名单 CIDR + 有序封禁表 O(log N)</text>
+  <text x="228" y="589" text-anchor="middle" fill="#fda4af" font-size="11.5">SeqLock 无锁 · 10s 心跳租约超时自动 Fail-Open</text>
+
+  <!-- Node 6: ConnSlots + ShortConnRing -->
+  <rect x="422" y="528" width="356" height="74" rx="8" fill="#102138" stroke="#34d399" stroke-width="1.6" />
+  <text x="600" y="550" text-anchor="middle" fill="#d1fae5" font-size="13.5" font-weight="700" class="mono">Local\NpcGuardConnSlots (v2)</text>
+  <text x="600" y="570" text-anchor="middle" fill="#93a4c7" font-size="12">~8.06 MiB · 65536 端口 × 2 槽交替登记</text>
+  <text x="600" y="589" text-anchor="middle" fill="#6ee7b7" font-size="11.5">映射 local_port → 公网 IP + ShortConnRing 短连接队列</text>
+
+  <!-- Arrows: npc.exe <-> MMF -->
+  <path d="M 358 458 L 358 522" stroke="#fb7185" stroke-width="2.2" fill="none" marker-start="url(#arr-red)" marker-end="url(#arr-red)" />
+  <text x="292" y="480" text-anchor="middle" fill="#fda4af" font-size="11.5" font-weight="600">只读查表 (微秒级)</text>
+
+  <path d="M 418 458 L 418 476 L 600 476 L 600 522" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arr-green)" />
+  <text x="514" y="470" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="600">② 写入端口映射 / 短连接</text>
+
+  <!-- ==================== EVENT LOG & GUARD SERVICE ==================== -->
+  <!-- Node 7: Windows Event Log -->
+  <rect x="540" y="654" width="256" height="172" rx="10" fill="#18233f" stroke="#fbbf24" stroke-width="1.8" />
+  <text x="668" y="680" text-anchor="middle" fill="#fef3c7" font-size="15" font-weight="700">Windows 事件日志</text>
+  <text x="668" y="700" text-anchor="middle" fill="#93a4c7" font-size="11.5">EvtSubscribe 实时推送</text>
+  <rect x="556" y="712" width="224" height="98" rx="6" fill="rgba(11,16,32,0.75)" stroke="#263559" />
+  <text x="668" y="734" text-anchor="middle" fill="#fde68a" font-size="12" class="mono">RdpCoreTS: 131 &amp; 140</text>
+  <text x="668" y="756" text-anchor="middle" fill="#fde68a" font-size="12" class="mono">Security: 4625 &amp; 4740</text>
+  <line x1="572" y1="768" x2="764" y2="768" stroke="#263559" stroke-width="1" />
+  <text x="668" y="786" text-anchor="middle" fill="#34d399" font-size="12" class="mono">LocalSessionMgr: 21 &amp; 25</text>
+  <text x="668" y="803" text-anchor="middle" fill="#6ee7b7" font-size="11">V4.4 正向登录/重连成功信号</text>
+
+  <!-- Arrow: RDP -> Event Log (right side corridor) -->
+  <path d="M 796 396 L 810 396 L 810 738 L 802 738" stroke="#fbbf24" stroke-width="2.2" fill="none" marker-end="url(#arr-amber)" />
+
+  <!-- Node 8: npc-guard.exe Service -->
+  <rect x="44" y="654" width="460" height="172" rx="10" fill="#18233f" stroke="#a78bfa" stroke-width="2" />
+  <text x="274" y="680" text-anchor="middle" fill="#ede9fe" font-size="15.5" font-weight="700">npc-guard.exe（C++ Windows 守护服务）</text>
+  <text x="62" y="706" fill="#c4b5fd" font-size="12.5">1. 订阅事件 → 用 ActivityID 反查 ConnSlots 还原真实公网 IP</text>
+  <text x="62" y="728" fill="#fbbf24" font-size="12.5">2. 四道防线：快/慢 140 爆破 + 突发/慢速扫描 + /24 与风暴联动</text>
+  <text x="62" y="750" fill="#6ee7b7" font-size="12.5">3. V4.4 防误封：Slow 5s 宽限期 + Event 21/25 抵消 RDP 探针</text>
+  <text x="62" y="772" fill="#fda4af" font-size="12.5">4. 达阈值触发阶梯封禁 (24h → 7d → 90d) 并刷新 BanSnapshot</text>
+  <text x="62" y="796" fill="#93a4c7" font-size="11.5">SCM 5s/15s/60s 崩溃自启 · 10s 续租心跳 · 异常退出置 REVOKED 保活</text>
+  <text x="62" y="814" fill="#93a4c7" font-size="11.5">state.json 原子落盘重试 · 常驻内存 ~1.5~2.0 MiB</text>
+
+  <!-- Arrows: Event Log -> Guard, Guard -> MMF -->
+  <path d="M 540 740 L 510 740" stroke="#fbbf24" stroke-width="2.4" fill="none" marker-end="url(#arr-amber)" />
+
+  <path d="M 456 654 L 456 608" stroke="#34d399" stroke-width="2.2" fill="none" marker-end="url(#arr-green)" />
+  <text x="414" y="638" text-anchor="middle" fill="#6ee7b7" font-size="11.5" font-weight="600">③ 反查归因</text>
+
+  <path d="M 190 654 L 190 608" stroke="#a78bfa" stroke-width="2.4" fill="none" marker-end="url(#arr-purple)" />
+  <text x="128" y="638" text-anchor="middle" fill="#c4b5fd" font-size="11.5" font-weight="600">④ 单写发布封禁表</text>
+
+  <!-- ==================== MANAGEMENT BAR ==================== -->
+  <rect x="44" y="858" width="752" height="60" rx="10" fill="#18233f" stroke="#64748b" stroke-width="1.5" />
+  <text x="64" y="884" fill="#e2e8f0" font-size="14" font-weight="700">npc-guard-ui.exe 桌面控制台 / CLI 管理工具</text>
+  <text x="64" y="904" fill="#93a4c7" font-size="12">通过管理员权限 Named Pipe 与守护服务通信：查看封禁 / 热加白名单 / 模式切换 / 规则热重载 / 临时诊断</text>
+  <path d="M 274 826 L 274 852" stroke="#94a3b8" stroke-width="2" fill="none" marker-start="url(#arr-slate)" marker-end="url(#arr-slate)" />
+
+  <!-- Footer -->
+  <text x="420" y="950" text-anchor="middle" fill="#64748b" font-size="11">NPC-Guard V4.4 Architecture · 交互式动态演示请打开 docs/architecture.html</text>
+</svg>
