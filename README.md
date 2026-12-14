@@ -25,24 +25,42 @@
 
 > **交互式可视化工作原理图**：仓库内置了独立离线网页 [docs/architecture.html](docs/architecture.html)（下载或克隆仓库后，直接用浏览器双击打开，或开启 GitHub Pages 访问），支持一键切换演示 **① 已封禁 IP 秒断拦截**、**② 正常放行与端口登记**、**③ 爆破事件归因与自动封禁闭环** 三种动态数据流。
 
-### 1. 系统数据流总览
+### 1. 三大真实场景：一条连接进来后到底发生了什么？
 
-```mermaid
-flowchart LR
-    A["外网访客 / 扫描器<br/>(真实公网 IP)"] -->|"TCP 握手"| B["公网 VPS (nps)<br/>透传 RemoteAddr"]
-    B -->|"nps_mux 隧道"| C["内网 npc.exe (补丁版)<br/>guardCheckLink()"]
+> 以下说明整理自交互式原理页 [docs/architecture.html](docs/architecture.html)，专为**手机竖屏阅读**精简为逐跳步骤（电脑端可直接双击打开该网页查看动态路径演示）。
 
-    C <-->|"只读查表 (SeqLock 二分)"| M1["共享内存<br/>BanSnapshot (256 KiB)"]
-    C -->|"命中封禁: src.Close()<br/>0 字节 FIN 秒断"| B
-    C -->|"未命中/白名单: Dial"| D["本机 RDP 服务 (:3389)<br/>看到 127.0.0.1:&lt;port&gt;"]
-    C -->|"放行时写入 local_port → 公网IP<br/>短连接关闭写入 ShortConnRing"| M2["共享内存 (MMF v2)<br/>ConnSlots + ShortConnRing (~8.06 MiB)"]
+#### 场景 ①：已封禁 IP 再次来访（0 字节秒断，本机 RDP 零感知）
 
-    D -->|"认证失败 Event 131/140<br/>Security 4625/4740"| E["Windows 事件日志<br/>(EvtSubscribe 实时推送)"]
-    E --> F["npc-guard.exe<br/>(C++ Windows 服务)"]
-    F -->|"按端口+QPC 反查真实 IP"| M2
-    F -->|"达阈值刷新封禁表"| M1
-    G["npc-guard-ui.exe / CLI<br/>(Named Pipe)"] <--> F
-```
+1. **公网 VPS (`nps`)**：完成 TCP 三次握手，把来访者的**真实公网 IP** 封装进 `nps_mux` 隧道发往内网。
+2. **内网 `npc.exe`**：在拨号 `3389` 之前，微秒级无锁查共享内存 `BanSnapshot`（有序表二分查找）。
+3. **命中封禁 → 直接掐断**：**不拨号本机 `3389`**，直接 `src.Close()` 关闭子流（若开启 `micro_delay`，断开前随机拖延 250~400ms 拖慢扫描器）。
+
+> **攻击者视角看到了什么？**
+> - ① 与 VPS 的 TCP 握手成功（并非 VPS 防火墙 `DROP`）；
+> - ② 紧接着立刻收到 `TCP FIN` 断开，拿不到任何 RDP 握手字节（0 字节响应）；
+> - ③ 本机 Windows RDP 完全收不到包：**0 日志、0 CPU 消耗、0 账号锁定风险**。
+
+#### 场景 ②：正常用户登录 / 重连（放行登记 + V4.4 防误封）
+
+1. **查表放行**：`npc.exe` 查 `BanSnapshot` 未命中（或命中白名单），立即拨号本机 `127.0.0.1:3389`。
+2. **登记真实 IP**：放行瞬间，`npc.exe` 把 `本地临时源端口 → 真实公网 IP + 时间戳` 写入共享内存 `ConnSlots`（65536 端口 × 2 槽交替，防短连接端口复用覆盖）。
+3. **V4.4 正向会话识别（不误封自己）**：
+   - Windows 远程桌面客户端每次连接会先发一条 `<500ms` 的预协商探针短连接，紧接着再建正式长连接；
+   - 该探针先进入 `Slow` 5 秒宽限期（`slow_scan_grace_ms`），**不立刻判罚**；
+   - 约 1~2 秒后正式连接通过 Windows 认证，系统产生 `LocalSessionManager` Event `21`（登录）/ `25`（重连），`npc-guard` 通过 `ActivityID` 精准核实该公网 IP 并自动抵消本次探针，正常重连再多次也不会误封。
+
+#### 场景 ③：扫描器 / 爆破者来袭（精准还原公网 IP → 自动拉黑）
+
+- **路径 A · 密码爆破（认证失败）**：
+  1. 本机 RDP 看到的是 `127.0.0.1:<本地端口>`，认证失败时写入 Windows 日志 `RdpCoreTS` Event `131` / `140`（以及 `Security` `4625` / `4740`）。
+  2. `npc-guard.exe` 通过 `EvtSubscribe` 实时收到事件，用 `ActivityID` 关联到 `<本地端口>`，再反查 `ConnSlots` **精准还原真实公网 IP**。
+  3. 达到快速（10 分钟 5 次）或 24h 慢速阈值后，立即写入 `BanSnapshot` 触发阶梯封禁（`24h → 7d → 90d`），下一秒该 IP 即转入「场景 ①」被秒断。
+- **路径 B · 无认证端口扫描（高频 / 慢速 / 分布式）**：
+  1. 扫描器不输密码直接断开，`npc.exe` 将 `<3000ms` 的短连接写入无锁环形队列 `ShortConnRing`。
+  2. 突发高频（`Burst`）、同 `/24` 网段联动、全局风暴**即时拉黑**；低频慢速扫描在 5 秒宽限期到期且无真实 `21`/`25` 登录信号后自动计入并封禁。
+
+> **为什么永不会把自己锁在门外（Fail-Open）？**
+> `npc-guard.exe` 每 10 秒在共享内存中续租一次心跳；一旦守护服务停止、崩溃或心跳超时，`npc.exe` 会自动**全部放行**，绝不因补丁异常导致远程断联。
 
 ### 2. 拦截方式对比：DROP vs REJECT vs 当前方案
 
