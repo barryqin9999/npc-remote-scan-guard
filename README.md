@@ -1,6 +1,6 @@
 # NPC-Guard — 面向 NPS 内网穿透的 Windows RDP 防扫描与自动封禁补丁系统
 
-> **V4.1 · 纯内网侧零入侵部署 · 零第三方运行时依赖 · 双共享内存（MMF v2 + SeqLock）微秒级拦截 · 短连接扫描限流 + 微延迟 Tarpit 热下发 · Fail-Open 永不断联**
+> **V4.4 · 纯内网侧零入侵部署 · 零第三方运行时依赖 · 双共享内存（MMF v2 + SeqLock）微秒级拦截 · 四道防线（快/慢速 140 爆破 + 严格突发/慢速扫描 + 同 `/24` 与全局风暴分布式联动）· RDP 正向会话防误封（A-Slow 宽限期 + Event 21/25）· SCM 崩溃自启 · Fail-Open 永不断联**
 
 ---
 
@@ -56,10 +56,20 @@ flowchart LR
 
 1. **无锁零拷贝热路径（MMF v2）**：`npc.exe` 直接读取 Windows 页文件共享内存 `BanSnapshot` v2（SeqLock 无锁读取 + 白名单 CIDR 匹配 + 有序封禁表二分查找 `O(log N)`），微秒级完成判定，不走网络、不查磁盘。
 2. **高并发端口复用精准归因**：放行连接时，`npc.exe` 将本机临时源端口、真实公网 IP 与 QPC 单调时间戳写入 `ConnSlots`（65536 端口 × 2 槽交替，防止短连接端口复用覆盖）；`npc-guard.exe` 实时订阅 `RdpCoreTS/Operational`（Event `131` / `140`）与 `Security`（Event `4625` / `4740`），通过 `ActivityID` 关联并反查还原真实公网 IP。
-3. **短连接扫描限流（V4.1 新增，默认关闭按需热启）**：针对仅做 TCP 建连/Banner 探测而不触发 RDP Event 140 的纯扫描风暴，`npc.exe` 在连接关闭时通过 64 路分片锁向 `ShortConnRing`（1024 槽环形队列）发布短连接事件；`npc-guard.exe` 采用**五重防误封状态机**（静态/DDNS 白名单、活跃长会话豁免、`conn_generation` 跨 Event 140 去重与迟到撤回、250ms 防抖、Event 4740 锁号保护窗降级 ≤30 分钟冷却短封），默认阈值 `60s 内 ≥8 次 ≤3000ms 短连接` 触发 6 小时封禁。
-4. **微延迟 Tarpit 零重启热下发（V4.1 新增，默认关闭）**：通过 `BanSnapshot` v2 实时下发 `micro_delay_enabled` 及参数（默认 `250~400ms`、有界并发槽位上限 `12`），命中封禁时可零重启动态开启/关闭随机微延迟拖慢扫描器，满槽自动 `0ms` 秒断防资源耗尽。
-5. **Fail-Open 绝对保活（永不把自己锁在门外）**：若 `npc-guard` 服务停止、崩溃、写锁异常、契约版本不匹配或 10 秒心跳租约过期，`npc.exe` 自动**全部放行**，绝不会因守护进程故障导致合法管理员断连。
-6. **阶梯封禁 + 锁号保护 + 逃生舱**：默认 10 分钟内认证失败 5 次（3 秒去抖）即触发阶梯封禁（`24 小时 → 7 天 → 90 天`）；支持静态白名单与管理员私有 DDNS 动态白名单（带外自救逃生舱）。
+3. **四道防线全景防护（V4.3 核心升级）**：
+   * **第 1 道 · 快速认证爆破**：10 分钟内 RDP `Event 140` 失败 5 次（3 秒去抖）触发阶梯封禁（`24h → 7d → 90d`，V4.3 复发升级观察窗延长至 `168h / 7 天`）。
+   * **第 2 道 · 24h 慢速 140 爆破防护（V4.3 新增）**：针对每小时试探 1~2 次绕过 10 分钟短窗的低频爆破，按 `24 小时滑动窗 ≥ 5 次` 触发 `24 小时` 封禁，并**持久化至 `state.json`**，跨服务重启不丢计次；自然到期后复发照常进入 `7 天 → 90 天` 升级通道。
+   * **第 3 道 · 严格突发 + 24h 慢速单 IP 端口扫描（V4.3 升级）**：基于 `npc.exe` 零磁盘 64 路分片锁写入的 `ShortConnRing`，同时启用**突发收紧**（`60s 内 ≥ 4 次 ≤ 3000ms 短连接` 封 `24h`）与**24h 慢速扫描**（`24h 内 ≥ 3 次` 持久化封 `24h`）；全程保持五重防误封（静态/DDNS 白名单、活跃长会话豁免、`conn_generation` 跨 Event 140 去重与迟到撤回、250ms 防抖、锁号保护窗降级）。
+   * **第 4 道 · 同 `/24`（IPv6 `/64`）与全局风暴分布式扫描联动（V4.3 新增）**：
+     * **同网段连坐**：`30 分钟`内同一 `/24`（或 IPv6 `/64`）出现 `≥ 3 个`不同来源 IP 触发扫描脉冲，自动封禁该批来源 IP（`24h`）并将该网段标为 **`24 小时高危警戒`**，警戒期内同段新增非白名单 IP **1-hit 秒封**（同网段存在活跃合法长会话时自动豁免）；
+     * **全局风暴警戒**：`60 秒`内全网出现 `≥ 10 个`不同来源 IP 扫描风暴，自动进入 **`15 分钟全局警戒`**，警戒期内单 IP 突发阈值临时收紧至 **`2 次`** 速封。
+4. **微延迟 Tarpit 零重启热下发（默认关闭）**：通过 `BanSnapshot` v2 实时下发 `micro_delay_enabled` 及参数（默认 `250~400ms`、有界并发槽位上限 `12`），命中封禁时可零重启动态开启/关闭随机微延迟拖慢扫描器，满槽自动 `0ms` 秒断防资源耗尽。
+5. **归因、持久化与稳定性加固（V4.3 加固）**：
+   * **Security `4625` 锁号保护**：除 `Event 4740` 外，补充识别 Security `4625` 账户锁定状态码（`Status=0xC0000234`），采用事件原始 UTC 校验防历史重放；
+   * **Event `131` 时间锚归因加固**：引入 `±2s` 时间锚容差与细化歧义原因码，彻底避免高并发端口复用下的误归因；心跳改用单调 `QueryQpcNow()` 防时钟回拨干扰；
+   * **落盘重试与有界内存**：`state.json` 原子写盘在遭遇杀软/索引占锁（错误码 `5`/`32`）时自动执行 3 次退避重试（`50/150/300ms`），区分 1s 紧急 / 15s 延迟双级脏标记保持稳定空闲零写盘；所有核心状态容器均设硬上限与过期优先淘汰，常驻内存实测仅 `~1.5~2.0 MiB`；
+   * **SCM 崩溃自启**：`npc-guard.exe service install` 与 `Configure-NpcGuardRecovery.ps1` 自动配置 Windows 服务故障自动重启（`5s → 15s → 60s`，24h 重置计数，启用非零退出码触发）。
+6. **Fail-Open 绝对保活（永不把自己锁在门外）**：若 `npc-guard` 服务停止、崩溃、写锁异常、契约版本不匹配或 10 秒心跳租约过期，`npc.exe` 自动**全部放行**，绝不会因守护进程故障导致合法管理员断连；支持静态白名单与管理员私有 DDNS 动态白名单（带外自救逃生舱）。
 
 ---
 
@@ -80,8 +90,14 @@ C:\nps\                                 # 可自定义任意目录
     ├── npc-guard-ui.exe                # 桌面图形控制台（纯 Win32，免安装）
     ├── npc-guard.json                  # 守护策略配置（默认精简日志 A 档）
     └── scripts\
-        ├── Set-RdpCoreEventLogSize.ps1 # 扩容/还原 RdpCoreTS 事件日志
-        └── Uninstall-NpcGuard.ps1      # 一键干净卸载脚本
+        ├── Set-RdpCoreEventLogSize.ps1    # 扩容/还原 RdpCoreTS 事件日志（支持 4..128 MiB，默认 32 MiB）
+        ├── Configure-NpcGuardRecovery.ps1 # 一键配置 SCM 5s/15s/60s 崩溃自启与可选日志扩容
+        ├── Enable-EnforceMode.ps1         # 挂载 15 分钟自动回退保险并热切换至 enforce 模式
+        ├── rollback_common.ps1            # 双粒度 15 分钟自动回滚引擎（含互斥锁与幂等状态机）
+        ├── Arm-RollbackTask.cmd           # 手动挂载回滚定时任务
+        ├── Rollback-NPC.cmd / Confirm-NPC.cmd             # npc.exe 级回滚与确认
+        ├── Revert-GuardMode.cmd / Confirm-GuardMode.cmd   # 策略模式级回退与确认（零触碰 npc.exe）
+        └── Uninstall-NpcGuard.ps1         # 一键干净卸载脚本
 ```
 
 ### 2. 默认精简记录方式（防止扫描日志暴涨）
@@ -116,9 +132,9 @@ Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force
 ```
 
 脚本会自动完成以下全部工作：
-1. 仅复制最精简的运行文件到目标目录（默认 `C:\nps`）；
-2. 将 `RdpCoreTS/Operational` 事件日志容量扩容至 16 MiB（自动备份原值，防止高频扫描丢事件）；
-3. 注册并启动 **`NpcGuard`** Windows 系统服务；
+1. 仅复制最精简的运行文件与运维/回滚脚本到目标目录（默认 `C:\nps`）；
+2. 将 `RdpCoreTS/Operational` 事件日志容量扩容至 **32 MiB**（自动备份原值，防止高频扫描丢事件）；
+3. 注册并启动 **`NpcGuard`** Windows 系统服务，并配置 **SCM 5s/15s/60s 崩溃自动重启**；
 4. 以精简日志参数 **`-log_level=3`** 注册 **`Npc`** Windows 系统服务（若已填好 `server_addr` 与 `vkey` 则自动启动）。
 
 ---
@@ -146,9 +162,9 @@ compress=true
 **以管理员身份打开 CMD 或 PowerShell**，执行：
 
 ```powershell
-wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:16777216
+wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:33554432
 ```
-（或直接运行内置脚本：`powershell -ExecutionPolicy Bypass -File C:\nps\nps_guard\scripts\Set-RdpCoreEventLogSize.ps1 -Action Expand -TargetMiB 16`）
+（或直接运行内置脚本：`powershell -ExecutionPolicy Bypass -File C:\nps\nps_guard\scripts\Set-RdpCoreEventLogSize.ps1 -Action Expand -TargetMiB 32`）
 
 #### 第 3 步：注册为 Windows 系统服务（关键步骤）
 
@@ -159,7 +175,7 @@ wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:16
    C:\nps\nps_guard\npc-guard.exe service install
    net start NpcGuard
    ```
-   > `npc-guard.exe service install` 会自动将当前路径下的 `npc-guard.exe` 注册为开机自启（`SERVICE_AUTO_START`）的 `NpcGuard` 系统服务，并默认读取同目录的 `npc-guard.json`。
+   > `npc-guard.exe service install` 会自动将当前路径下的 `npc-guard.exe` 注册为开机自启（`SERVICE_AUTO_START`）的 `NpcGuard` 系统服务，自动配置 **5s / 15s / 60s SCM 崩溃自动重启**，并默认读取同目录的 `npc-guard.json`。
 
 2. **注册并启动 `Npc` 穿透客户端服务（启用精简日志 `-log_level=3`）**：
    ```cmd
@@ -172,12 +188,74 @@ wevtutil sl Microsoft-Windows-RemoteDesktopServices-RdpCoreTS/Operational /ms:16
 直接双击运行 **`C:\nps\nps_guard\npc-guard-ui.exe`**（免安装、零依赖）：
 * 查看 **状态总览**，确认 `NpcGuard` 运行正常、连接计数正常；
 * 在 **白名单管理** 中按需添加固定出口 IP / CIDR 或管理员 DDNS 域名；
-* 确认无误后，点击切换为 **拦截模式（enforce）**（或命令行执行 `C:\nps\nps_guard\npc-guard.exe mode enforce --json`）；
-* 如需启用 V4.1 的**短连接扫描限流**（`scan_guard_enabled`）或**微延迟 Tarpit**（`micro_delay_enabled`），可在观察确认无误后通过控制台“规则与诊断”页或修改 `npc-guard.json` 后执行 `config reload` 零重启热开启。
+* 确认无误后，推荐运行 `C:\nps\nps_guard\scripts\Enable-EnforceMode.ps1`（自动挂载 15 分钟回退保险并热切换为 `enforce`，远程验证正常后在 15 分钟内执行 `Confirm-GuardMode.cmd` 锁定），或在控制台直接切换为 **拦截模式（enforce）**；
+* 如需启用**微延迟 Tarpit**（`micro_delay_enabled`，默认关闭）或微调四道防线参数，可在控制台“规则与诊断”页或修改 `npc-guard.json` 后执行 `config reload` 零重启热生效。
 
 ---
 
-## 五、常用日常运维命令与卸载
+### 方式三：V4.1 → V4.3 无感升级（零触碰 `npc.exe`）
+
+V4.3 完整保持 **MMF Schema V2** 二进制契约不变，`npc.exe` 无需替换、无需重启，现有远程会话全程不断开：
+
+```powershell
+# 1. 仅停止 NpcGuard 守护服务（此期间 npc.exe 自动 Fail-Open 放行，不断现网连接）
+Stop-Service -Name NpcGuard
+
+# 2. 仅覆盖 nps_guard\npc-guard.exe、nps_guard\npc-guard-ui.exe 及 nps_guard\scripts\
+#    保留你现有的 C:\nps\nps_guard\npc-guard.json（V4.3 100% 向后兼容 V4.1 配置，未显式写入的新字段自动套用 V4.3 安全默认值）
+
+# 3. 补配 SCM 5s/15s/60s 崩溃自启并将 RdpCoreTS/Operational 扩容至 32 MiB（零触碰 npc.exe）
+powershell -ExecutionPolicy Bypass -File C:\nps\nps_guard\scripts\Configure-NpcGuardRecovery.ps1 -Action Apply -RdpLogMiB 32
+
+# 4. 启动 NpcGuard 服务，建议先以 observe 模式观察 30 分钟确认零误杀
+Start-Service -Name NpcGuard
+C:\nps\nps_guard\npc-guard.exe status --json
+
+# 5. 确认无误后带 15 分钟自动回退保险切回 enforce，验证通过后执行 Confirm-GuardMode.cmd 锁定
+powershell -ExecutionPolicy Bypass -File C:\nps\nps_guard\scripts\Enable-EnforceMode.ps1
+# 验证远程登录正常后（15 分钟内）：
+C:\nps\nps_guard\scripts\Confirm-GuardMode.cmd
+```
+
+---
+
+## 五、V4.3 核心配置项说明（`npc-guard.json`）
+
+完整模板见 [config/npc-guard.json.example](config/npc-guard.json.example)。默认模板始终保持 `mode = "observe"`、`static_whitelist = []`、`ddns_whitelist_domains = []`、`micro_delay_enabled = false`，确保首次上线安全可控。
+
+| 分类 | 配置项 | V4.3 默认值 | 允许范围 | 说明 |
+| :--- | :--- | :---: | :---: | :--- |
+| **基础与复发** | `mode` | `"observe"` | `observe` / `enforce` | 观察模式仅统计不封禁；拦截模式实时生效 |
+| | `recurrence_window_hours` | `168` | `1..2160` | 封禁自然到期后的复发升级观察窗（7 天，原 V4.1 为 24h） |
+| **24h 慢速 140 爆破** | `slow_auth_guard_enabled` | `true` | `bool` | 启用 24 小时跨重启持久化慢速认证爆破防护 |
+| | `slow_auth_window_hours` | `24` | `1..168` | 慢速认证失败统计窗口（小时） |
+| | `slow_auth_threshold_strikes` | `5` | `2..100` | 窗内累计去抖认证失败触发阈值 |
+| | `slow_auth_ban_hours` | `24` | `1..720` | 命中慢速爆破的首封时长（小时） |
+| **突发短连接扫描** | `scan_guard_enabled` | `true` | `bool` | 启用基于 `ShortConnRing` 的短连接扫描限流 |
+| | `scan_short_conn_max_ms` | `3000` | `100..60000` | 判定为短连接的持续时间上限（毫秒） |
+| | `scan_window_seconds` | `60` | `10..3600` | 突发短连接滑动窗口（秒） |
+| | `scan_threshold_count` | `4` | `2..200` | 窗内短连接触发阈值（V4.3 从 8 收紧至 4） |
+| | `scan_ban_hours` | `24` | `1..720` | 命中突发扫描的封禁时长（小时，V4.3 从 6h 升至 24h） |
+| **24h 慢速扫描** | `slow_scan_guard_enabled` | `true` | `bool` | 启用 24 小时跨重启持久化慢速单 IP 扫描防护 |
+| | `slow_scan_window_hours` | `24` | `1..168` | 慢速扫描统计窗口（小时） |
+| | `slow_scan_threshold_count` | `3` | `2..200` | 窗内去重短连接扫描脉冲阈值 |
+| | `slow_scan_ban_hours` | `24` | `1..720` | 命中慢速扫描的封禁时长（小时） |
+| | `slow_scan_grace_ms` | `5000` | `0..30000` | **V4.4 新增**：慢速扫描延迟结算宽限期（毫秒）；配合 `LocalSessionManager 21/25` 正向会话信号消除 RDP 双连接握手误封 |
+| **分布式扫描联动** | `dist_scan_guard_enabled` | `true` | `bool` | 启用同网段连坐与全局风暴分布式联动 |
+| | `dist_subnet_window_minutes` | `30` | `5..1440` | 同 `/24`（IPv6 `/64`）汇聚窗口（分钟） |
+| | `dist_subnet_unique_ips` | `3` | `2..50` | 同网段触发连坐的不同来源 IP 数阈值 |
+| | `dist_subnet_watch_hours` | `24` | `1..168` | 同网段高危警戒持续时间（期内新 IP 1-hit 秒封） |
+| | `dist_subnet_ban_hours` | `24` | `1..720` | 分布式联动封禁时长（小时） |
+| | `dist_storm_window_seconds` | `60` | `10..600` | 全局扫描风暴检测窗口（秒） |
+| | `dist_storm_unique_ips` | `10` | `3..500` | 触发全局风暴警戒的不同来源 IP 数 |
+| | `dist_storm_hold_minutes` | `15` | `1..120` | 全局风暴警戒持续时长（分钟） |
+| | `dist_storm_ip_threshold` | `2` | `1..20` | 全局警戒期内单 IP 临时收紧阈值 |
+
+> 说明：老版本 V4.1 的 `npc-guard.json` 中若未包含 V4.3 新增字段，升级后服务会自动补齐上述默认值并在需要时生效；可通过 `npc-guard.exe config check --json` 验证配置合法性。
+
+---
+
+## 六、常用日常运维命令与卸载
 
 ### 1. CLI 运维速查
 
@@ -205,7 +283,7 @@ $g = "C:\nps\nps_guard\npc-guard.exe"
 
 ---
 
-## 六、从源码自行编译
+## 七、从源码自行编译
 
 仓库包含全部源码与协议契约文档：
 
@@ -221,6 +299,15 @@ $g = "C:\nps\nps_guard\npc-guard.exe"
   ```
 * `contracts/`：共享内存二进制布局契约（[MMF-Contract.md](contracts/MMF-Contract.md)、[mmf_contract.h](contracts/mmf_contract.h)）与 CLI 契约（[CLI-Contract.md](contracts/CLI-Contract.md)）。
 
-## 七、许可证
+## 八、版本更新历史（Changelog）
+
+完整变更记录见 [CHANGELOG.md](CHANGELOG.md)：
+
+* **V4.4.0（2026-12-14）**：根治 Windows RDP 客户端预协商短连接导致的 `slow_scan_ban` 误封——仅对 `Slow` 路径引入可配置有界延迟结算宽限期（`slow_scan_grace_ms`，默认 `5000ms`），新增 `LocalSessionManager/Operational` Event `21`/`25` 可选订阅并通过既有 `ActivityID` 精确归因已认证公网 IP，抑制时间窗口匹配的待定探针短连接及最多 1 条对应 `Burst` 探针，保持 `Burst`/`dist_subnet`/`dist_storm` 即时拦截并封堵未认证空长连接绕过。
+* **V4.3.0（2026-12-09）**：升级四道防线全景防护——新增 24h 持久化慢速 140 爆破（`slow_auth_guard`）、24h 持久化慢速单 IP 扫描（`slow_scan_guard`）、同 `/24`（IPv6 `/64`）与全局风暴分布式联动（`dist_scan_guard`）；加固 `Security 4625` 锁号识别、`Event 131` ±2s 时间锚容差、`state.json` 原子写盘重试、SCM `5s/15s/60s` 崩溃自启与双粒度 15 分钟自动回滚脚本。
+* **V4.1.0（2026-12-08）**：升级 MMF Schema v2（新增 64 路分片锁 `ShortConnRing`），引入单 IP 突发短连接扫描限流（`scan_guard`）与零重启热下发微延迟 Tarpit（`micro_delay`），接入上游 `ehang-io/nps v0.26.9` Git Submodule 补丁构建体系。
+* **V4.0.0（2026-12-07）**：初始发布——基于 MMF v1 + SeqLock 的纯内网零入侵 RDP 防扫描与阶梯封禁系统，支持 `RdpCoreTS 131/140` 与 `Security 4740` 真实公网 IP 归因、Fail-Open 保活、静态/DDNS 白名单及纯原生 Win32 桌面控制台 `npc-guard-ui.exe`。
+
+## 九、许可证
 
 本项目基于 [MIT License](LICENSE) 开源。`src/npc-patch/` 涉及的 NPS 上游代码遵循原项目许可协议。

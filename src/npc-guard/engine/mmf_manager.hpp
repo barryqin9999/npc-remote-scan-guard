@@ -26,6 +26,7 @@ struct AttributedConn {
     uint64_t start_qpc = 0;
     uint64_t end_qpc = 0;
     uint16_t target_port = 0;
+    uint64_t writer_start_qpc = 0;
 };
 
 struct ShortConnEvent : AttributedConn {
@@ -36,9 +37,14 @@ struct ShortConnEvent : AttributedConn {
 enum class AttributionResult : uint8_t {
     Matched = 0,
     NoConnMmf = 1,
-    NoMatch = 2,
-    Ambiguous = 3,
+    NoSlot = 2,
+    AmbiguousSlot = 3,
     TornRead = 4,
+    No131,
+    ZeroPort,
+    NonPublicIp,
+    NoMatch = NoSlot,
+    Ambiguous = AmbiguousSlot,
 };
 
 // Single-writer SeqLock publisher for Local\NpcGuardBanSnapshot
@@ -93,7 +99,8 @@ public:
     AttributionResult LookupUnique(uint16_t local_src_port,
                                    uint64_t event_qpc,
                                    uint64_t tolerance_qpc,
-                                   AttributedConn& out);
+                                   AttributedConn& out,
+                                   uint64_t event_131_qpc = 0);
 
     // Reads atomic counters from ConnSlotsHeader.
     ConnSlotStats ReadStats();

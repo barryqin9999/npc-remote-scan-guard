@@ -213,6 +213,10 @@ bool ParseCidr(std::string_view text, CidrEntry& out) {
     if (!ParseNormalizedIp(ip_part, out.ip)) {
         return false;
     }
+    if (out.ip.family == NPC_GUARD_AF_IPV4 && ip_part.find(':') != std::string_view::npos) {
+        if (prefix < 96 || prefix > 128) return false;
+        prefix -= 96;
+    }
     const uint32_t max_bits = (out.ip.family == NPC_GUARD_AF_IPV4) ? 32u : 128u;
     if (prefix > max_bits) {
         return false;

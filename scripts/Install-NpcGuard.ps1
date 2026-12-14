@@ -5,8 +5,8 @@
 .DESCRIPTION
     Installs only the minimal required files (zero legacy logs or extra configs),
     configures minimal logging by default (npc -log_level=3, npc-guard log_level=A),
-    expands RdpCoreTS/Operational event log to 16 MiB, and registers both
-    'Npc' and 'NpcGuard' as Windows Services.
+    expands RdpCoreTS/Operational event log to 32 MiB, configures SCM crash auto-restart
+    (5s/15s/60s), and registers both 'Npc' and 'NpcGuard' as Windows Services.
 
 .EXAMPLE
     # Interactive / default install to C:\nps (edit npc.conf afterwards if ServerAddr/VKey omitted)
@@ -53,14 +53,26 @@ $srcGuard     = Join-Path $binRoot "nps_guard\npc-guard.exe"
 $srcGuardUi   = Join-Path $binRoot "nps_guard\npc-guard-ui.exe"
 $srcNpcConf   = Join-Path $binRoot "nps_client\conf\npc.conf"
 $srcGuardJson = Join-Path $binRoot "nps_guard\npc-guard.json"
-$srcEvScript  = @(
-    (Join-Path $PSScriptRoot "Set-RdpCoreEventLogSize.ps1"),
-    (Join-Path $binRoot "nps_guard\scripts\Set-RdpCoreEventLogSize.ps1")
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-$srcUninst    = @(
-    (Join-Path $PSScriptRoot "Uninstall-NpcGuard.ps1"),
-    (Join-Path $binRoot "nps_guard\scripts\Uninstall-NpcGuard.ps1")
-) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+$scriptNames = @(
+    "Set-RdpCoreEventLogSize.ps1",
+    "Configure-NpcGuardRecovery.ps1",
+    "Enable-EnforceMode.ps1",
+    "Uninstall-NpcGuard.ps1",
+    "rollback_common.ps1",
+    "Arm-RollbackTask.cmd",
+    "Rollback-NPC.cmd",
+    "Confirm-NPC.cmd",
+    "Revert-GuardMode.cmd",
+    "Confirm-GuardMode.cmd"
+)
+$resolvedScripts = @{}
+foreach ($sn in $scriptNames) {
+    $found = @(
+        (Join-Path $PSScriptRoot $sn),
+        (Join-Path $binRoot "nps_guard\scripts\$sn")
+    ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+    if ($found) { $resolvedScripts[$sn] = $found }
+}
 
 foreach ($req in @($srcNpc, $srcGuard, $srcGuardUi)) {
     if (-not (Test-Path -LiteralPath $req)) { throw "Missing required binary: $req" }
@@ -102,8 +114,9 @@ function Copy-IfDifferent($from, $to) {
 Copy-IfDifferent $srcNpc     $dstNpc
 Copy-IfDifferent $srcGuard   $dstGuard
 Copy-IfDifferent $srcGuardUi $dstGuardUi
-if (Test-Path $srcEvScript) { Copy-IfDifferent $srcEvScript (Join-Path $scriptsDir "Set-RdpCoreEventLogSize.ps1") }
-if (Test-Path $srcUninst)   { Copy-IfDifferent $srcUninst   (Join-Path $scriptsDir "Uninstall-NpcGuard.ps1") }
+foreach ($sn in $resolvedScripts.Keys) {
+    Copy-IfDifferent $resolvedScripts[$sn] (Join-Path $scriptsDir $sn)
+}
 
 # Write npc-guard.json (preserve existing user config if present)
 if (-not (Test-Path -LiteralPath $dstGuardJson)) {
@@ -122,7 +135,7 @@ if (-not (Test-Path -LiteralPath $dstGuardJson)) {
             first_ban_hours = 24
             second_ban_days = 7
             max_ban_days = 90
-            recurrence_window_hours = 24
+            recurrence_window_hours = 168
             lockout_guard_minutes = 30
             static_whitelist = @()
             ddns_whitelist_domains = @()
@@ -131,12 +144,29 @@ if (-not (Test-Path -LiteralPath $dstGuardJson)) {
             micro_delay_min_ms = 250
             micro_delay_max_ms = 400
             micro_delay_max_slots = 12
-            scan_guard_enabled = $false
+            scan_guard_enabled = $true
             scan_short_conn_max_ms = 3000
             scan_window_seconds = 60
-            scan_threshold_count = 8
+            scan_threshold_count = 4
             scan_debounce_ms = 250
-            scan_ban_hours = 6
+            scan_ban_hours = 24
+            slow_auth_guard_enabled = $true
+            slow_auth_window_hours = 24
+            slow_auth_threshold_strikes = 5
+            slow_auth_ban_hours = 24
+            slow_scan_guard_enabled = $true
+            slow_scan_window_hours = 24
+            slow_scan_threshold_count = 3
+            slow_scan_ban_hours = 24
+            dist_scan_guard_enabled = $true
+            dist_subnet_window_minutes = 30
+            dist_subnet_unique_ips = 3
+            dist_subnet_watch_hours = 24
+            dist_subnet_ban_hours = 24
+            dist_storm_window_seconds = 60
+            dist_storm_unique_ips = 10
+            dist_storm_hold_minutes = 15
+            dist_storm_ip_threshold = 2
         } | ConvertTo-Json -Depth 4
         [IO.File]::WriteAllText($dstGuardJson, $defaultCfg, (New-Object Text.UTF8Encoding($false)))
     }
@@ -185,18 +215,22 @@ compress=true
 $checkOut = & $dstGuard config check --path $dstGuardJson --json
 if ($LASTEXITCODE -ne 0) { throw "npc-guard.json validation failed: $checkOut" }
 
-# 7. Expand RdpCoreTS/Operational event log to 16 MiB (with backup)
+# 7. Expand RdpCoreTS/Operational event log to 32 MiB (with backup)
 $evScriptPath = Join-Path $scriptsDir "Set-RdpCoreEventLogSize.ps1"
 if (Test-Path -LiteralPath $evScriptPath) {
-    & $evScriptPath -Action Expand -TargetMiB 16
+    & $evScriptPath -Action Expand -TargetMiB 32
 }
 
-# 8. Register & start NpcGuard Windows Service
+# 8. Register & start NpcGuard Windows Service (with SCM crash auto-restart 5s/15s/60s)
 $svcGuard = Get-Service -Name "NpcGuard" -ErrorAction SilentlyContinue
 if (-not $svcGuard) {
     Write-Host "[INFO] Installing Windows Service: NpcGuard ..."
     & $dstGuard service install --json | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "Failed to install NpcGuard service (exit $LASTEXITCODE)." }
+}
+$recoveryScript = Join-Path $scriptsDir "Configure-NpcGuardRecovery.ps1"
+if (Test-Path -LiteralPath $recoveryScript) {
+    & $recoveryScript -Action Apply -RdpLogMiB 0 | Out-Null
 }
 if (-not $NoStart) {
     Start-Service -Name "NpcGuard"

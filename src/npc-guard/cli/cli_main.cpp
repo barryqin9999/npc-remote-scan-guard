@@ -107,6 +107,11 @@ int RunCliMain(int argc, wchar_t* argv[]) {
         std::cout << "\nScan guard: " << (value("scan_guard_enabled") == "true" ? "ON" : "OFF")
                   << ", short connections " << value("short_conn_total") << ", ring overflows " << value("short_conn_ring_overflows")
                   << ", bans " << value("scan_bans_total") << ", would ban " << value("scan_would_ban_total") << '\n';
+        std::cout << "Slow auth bans: " << value("slow_bans_total")
+                  << ", slow scan bans: " << value("slow_scan_bans_total")
+                  << ", distributed scan bans: " << value("dist_scan_bans_total")
+                  << ", scan storm: " << (value("scan_storm_active") == "true" ? "ON" : "OFF")
+                  << ", watched subnets: " << value("watched_subnets_count") << '\n';
     }
     const auto code = response.find("\"code\"");
     if (code == std::string::npos) return static_cast<int>(ExitCode::RuntimeError);

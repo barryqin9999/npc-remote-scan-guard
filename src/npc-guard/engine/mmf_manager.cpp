@@ -77,6 +77,14 @@ bool MatchesEvent(const NpcGuardConnSlot& slot, uint64_t event_qpc,
             event_qpc - slot.end_qpc <= tolerance_qpc);
 }
 
+bool CoversAnchor(const NpcGuardConnSlot& slot, uint64_t anchor, uint64_t now,
+                  uint64_t tolerance) noexcept {
+    if (anchor == 0) return true;
+    const uint64_t end = slot.end_qpc == 0 ? now : slot.end_qpc;
+    return (anchor >= slot.start_qpc || slot.start_qpc - anchor <= tolerance) &&
+           (anchor <= end || anchor - end <= tolerance);
+}
+
 } // namespace
 
 BanSnapshotWriter::~BanSnapshotWriter() { Close(); }
@@ -193,12 +201,13 @@ bool BanSnapshotWriter::Publish(const GuardConfig& config, bool lockout_guard_ac
         (config.mode == GuardMode::Enforce ? NPC_GUARD_FLAG_ENFORCE : 0u) |
         (lockout_guard_active ? NPC_GUARD_FLAG_LOCKOUT_GUARD : 0u) |
         (config.micro_delay_enabled ? NPC_GUARD_FLAG_MICRO_DELAY : 0u) |
-        (config.scan_guard_enabled ? NPC_GUARD_FLAG_SCAN_GUARD : 0u));
+        ((config.scan_guard_enabled || config.slow_scan_guard_enabled ||
+          config.dist_scan_guard_enabled) ? NPC_GUARD_FLAG_SCAN_GUARD : 0u));
     header.micro_delay_min_ms = static_cast<uint16_t>(config.micro_delay_min_ms);
     header.micro_delay_max_ms = static_cast<uint16_t>(config.micro_delay_max_ms);
     header.micro_delay_max_slots = static_cast<uint16_t>(config.micro_delay_max_slots);
     header.scan_short_conn_max_ms = static_cast<uint16_t>(config.scan_short_conn_max_ms);
-    header.publish_qpc = now_qpc;
+    header.publish_qpc = std::max(header.publish_qpc, now_qpc);
     header.lease_qpc = qpc_freq_ * kLeaseSeconds;
     header.qpc_freq = qpc_freq_;
     header.whitelist_count = static_cast<uint32_t>(whitelist_count);
@@ -215,7 +224,7 @@ void BanSnapshotWriter::PublishRevoked(uint64_t now_qpc) noexcept {
     const uint64_t odd = BeginWrite(seq);
     header.schema_version = NPC_GUARD_SCHEMA_VERSION;
     header.flags = NPC_GUARD_FLAG_REVOKED;
-    header.publish_qpc = now_qpc;
+    header.publish_qpc = std::max(header.publish_qpc, now_qpc);
     header.ban_count = 0;
     last_seq_ = CommitWrite(seq, odd);
 }
@@ -306,8 +315,10 @@ bool ConnSlotsReader::ReadSlotSeqLock(uint32_t slot_index, NpcGuardConnSlot& out
 }
 
 AttributionResult ConnSlotsReader::LookupUnique(uint16_t local_src_port, uint64_t event_qpc,
-                                                uint64_t tolerance_qpc, AttributedConn& out) {
+                                                uint64_t tolerance_qpc, AttributedConn& out,
+                                                uint64_t event_131_qpc) {
     out = {};
+    if (local_src_port == 0) return AttributionResult::ZeroPort;
     if (!EnsureOpen()) return AttributionResult::NoConnMmf;
 
     const uint64_t writer_start = WriterStartQpc();
@@ -318,18 +329,26 @@ AttributionResult ConnSlotsReader::LookupUnique(uint16_t local_src_port, uint64_
         writer_start != WriterStartQpc()) {
         return AttributionResult::TornRead;
     }
-    const bool first_matches = MatchesEvent(first, event_qpc, tolerance_qpc);
-    const bool second_matches = MatchesEvent(second, event_qpc, tolerance_qpc);
-    if (first_matches && second_matches) return AttributionResult::Ambiguous;
-    if (!first_matches && !second_matches) return AttributionResult::NoMatch;
+    const uint64_t now_qpc = event_131_qpc != 0 ? QueryQpcNow() : 0;
+    const uint64_t anchor_tolerance = event_131_qpc != 0 ? 2 * QueryQpcFreq() : 0;
+    const bool first_matches = MatchesEvent(first, event_qpc, tolerance_qpc) &&
+        CoversAnchor(first, event_131_qpc, now_qpc, anchor_tolerance);
+    const bool second_matches = MatchesEvent(second, event_qpc, tolerance_qpc) &&
+        CoversAnchor(second, event_131_qpc, now_qpc, anchor_tolerance);
+    if (first_matches && second_matches) return AttributionResult::AmbiguousSlot;
+    if (!first_matches && !second_matches) return AttributionResult::NoSlot;
 
     const auto& match = first_matches ? first : second;
-    out.visitor_ip.family = match.addr_family;
-    std::copy_n(match.visitor_ip, out.visitor_ip.bytes.size(), out.visitor_ip.bytes.begin());
+    NormalizedIp ip{};
+    ip.family = match.addr_family;
+    std::copy_n(match.visitor_ip, ip.bytes.size(), ip.bytes.begin());
+    if (!IsPublicBannableIp(ip)) return AttributionResult::NonPublicIp;
+    out.visitor_ip = ip;
     out.conn_generation = match.conn_generation;
     out.start_qpc = match.start_qpc;
     out.end_qpc = match.end_qpc;
     out.target_port = match.target_port;
+    out.writer_start_qpc = writer_start;
     return AttributionResult::Matched;
 }
 

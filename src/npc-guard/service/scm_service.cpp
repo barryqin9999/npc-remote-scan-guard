@@ -54,13 +54,15 @@ ExitCode RunDaemon(const std::wstring& input) {
     BanSnapshotWriter writer; std::string error;
     if (!writer.Initialize(GetEnvW(L"NPC_GUARD_MMF_SUFFIX"), error)) return ExitCode::RuntimeError;
     ConnSlotsReader reader; reader.SetSuffix(GetEnvW(L"NPC_GUARD_MMF_SUFFIX"));
-    GuardEngine engine(writer, reader); std::atomic<bool> dirty{false};
-    engine.SetCallbacks({[&](LogLevel level, const std::string& category, const std::string& message) { logger.Log(level, category, message); }, [&]() { dirty.store(true); }});
+    GuardEngine engine(writer, reader);
+    engine.SetCallbacks({[&](LogLevel level, const std::string& category, const std::string& message) { logger.Log(level, category, message); }, []() {}});
     engine.ApplyConfig(cfg);
     PersistedState state; bool existed = false;
+    bool clock_rollback = false;
     if (!LoadState(state_path, state, existed, error)) { writer.PublishRevoked(QueryQpcNow()); return ExitCode::RuntimeError; }
     if (existed && !engine.RestoreState(state, QueryUtcEpochSec(), QueryQpcNow())) {
         if (!engine.IsDegradedReadOnly()) { writer.PublishRevoked(QueryQpcNow()); return ExitCode::RuntimeError; }
+        clock_rollback = true;
         logger.Log(LogLevel::A, "clock_rollback", "Entering degraded read-only mode due to UTC clock rollback");
     }
     if (!engine.StartEventSubscriptions(IsEnvTruthy(L"NPC_GUARD_DISABLE_WEVT"), error)) logger.Log(LogLevel::A, "wevt", error);
@@ -78,17 +80,42 @@ ExitCode RunDaemon(const std::wstring& input) {
     if (!pipe.Start(GetEnvW(L"NPC_GUARD_PIPE_SUFFIX"), IsEnvTruthy(L"NPC_GUARD_SANDBOX_MODE"), error)) { engine.ShutdownAndRevoke(); engine.StopEventSubscriptions(); return ExitCode::RuntimeError; }
     Report(SERVICE_RUNNING);
     ULONGLONG next_tick = 0, next_dns = 0, next_summary = GetTickCount64() + 3600000;
-    while (WaitForSingleObject(stop_event, 1000) == WAIT_TIMEOUT) {
+    ULONGLONG deferred_deadline = 0;
+    ULONGLONG next_save_retry = 0;
+    bool save_pending = false;
+    auto flush_state = [&]() {
+        if (clock_rollback) return false;
+        engine.ClearDirtyFlags();
+        bool retried = false;
+        if (!SaveStateAtomic(state_path, engine.ExportState(QueryUtcEpochSec()), error, &retried)) {
+            save_pending = true;
+            next_save_retry = GetTickCount64() + 10000;
+            engine.SetDegradedReadOnly(true);
+            logger.Log(LogLevel::A, "state", error);
+            return false;
+        }
+        const bool recovered = save_pending;
+        save_pending = false;
+        next_save_retry = 0;
+        deferred_deadline = 0;
+        if (recovered) engine.SetDegradedReadOnly(false);
+        if (retried || recovered) logger.Log(LogLevel::A, "state_recovered", "State save succeeded after retry");
+        return true;
+    };
+    while (WaitForSingleObject(stop_event, 250) == WAIT_TIMEOUT) {
         const ULONGLONG now = GetTickCount64();
         if (now >= next_tick) { const auto current_utc = QueryUtcEpochSec(); const auto current_qpc = QueryQpcNow(); engine.Tick(current_utc, current_qpc); const auto cfg_now = engine.GetConfig(); logger.UpdatePolicy(engine.GetStatus(current_utc, current_qpc).log_level, cfg_now.log_retention_days, cfg_now.log_max_total_mib); next_tick = now + 10000; }
-        if (dirty.exchange(false)) { if (!SaveStateAtomic(state_path, engine.ExportState(QueryUtcEpochSec()), error)) { dirty.store(true); logger.Log(LogLevel::A, "state", error); } }
+        if (engine.HasDeferredDirty() && deferred_deadline == 0) deferred_deadline = now + 15000;
+        if ((save_pending && now >= next_save_retry) || engine.HasUrgentDirty() || (deferred_deadline && now >= deferred_deadline)) {
+            flush_state();
+        }
         const auto current = engine.GetConfig();
         const bool force_dns = ddns_refresh_now.exchange(false);
         if (!current.ddns_whitelist_domains.empty() && (force_dns || now >= next_dns)) { std::vector<std::string> warnings; const auto entries = ResolveDdnsWhitelist(current.ddns_whitelist_domains, warnings); engine.UpdateDdnsWhitelist(entries, QueryUtcEpochSec(), QueryQpcNow()); for (const auto& warning : warnings) logger.Log(LogLevel::A, "ddns", warning); next_dns = now + static_cast<ULONGLONG>(current.ddns_refresh_seconds) * 1000; }
-        if (now >= next_summary) { const auto summary = engine.DrainHourlySummary(); if (summary.bans_issued || summary.lockout_cooldowns || summary.skipped_ambiguous || summary.events_4625_enabled_user || summary.events_4740_total || !summary.top_unauth_ips.empty()) logger.Log(LogLevel::B, "summary", "bans=" + std::to_string(summary.bans_issued) + " cooldowns=" + std::to_string(summary.lockout_cooldowns) + " ambiguous=" + std::to_string(summary.skipped_ambiguous)); next_summary = now + 3600000; }
+        if (now >= next_summary) { const auto summary = engine.DrainHourlySummary(); logger.Log(LogLevel::B, "summary", "bans=" + std::to_string(summary.bans_issued) + " cooldowns=" + std::to_string(summary.lockout_cooldowns) + " ambiguous=" + std::to_string(summary.skipped_ambiguous) + " events_4625_enabled_user=" + std::to_string(summary.events_4625_enabled_user) + " events_4740_total=" + std::to_string(summary.events_4740_total) + " slow_bans_total=" + std::to_string(summary.slow_bans_total) + " slow_scan_bans_total=" + std::to_string(summary.slow_scan_bans_total) + " dist_scan_bans_total=" + std::to_string(summary.dist_scan_bans_total) + " scan_storm_active=" + (summary.scan_storm_active ? "true" : "false") + " watched_subnets_count=" + std::to_string(summary.watched_subnets_count)); next_summary = now + 3600000; }
     }
     engine.ShutdownAndRevoke(); pipe.Stop(); engine.StopEventSubscriptions();
-    return SaveStateAtomic(state_path, engine.ExportState(QueryUtcEpochSec()), error) ? ExitCode::Ok : ExitCode::RuntimeError;
+    return (!save_pending && !engine.IsDirty()) || flush_state() ? ExitCode::Ok : ExitCode::RuntimeError;
 }
 void WINAPI ServiceMain(DWORD, wchar_t**) {
     status_handle = RegisterServiceCtrlHandlerExW(L"NpcGuard", Control, nullptr);
@@ -118,6 +145,17 @@ ExitCode InstallWindowsService(const std::wstring& config, bool json) {
     if (!manager) return GetLastError() == ERROR_ACCESS_DENIED ? ExitCode::AccessDenied : ExitCode::RuntimeError;
     SC_HANDLE service = CreateServiceW(manager, L"NpcGuard", L"NpcGuard", SERVICE_ALL_ACCESS, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START, SERVICE_ERROR_NORMAL, command.c_str(), nullptr, nullptr, nullptr, nullptr, nullptr);
     if (!service) { const DWORD err = GetLastError(); CloseServiceHandle(manager); return err == ERROR_ACCESS_DENIED ? ExitCode::AccessDenied : ExitCode::RuntimeError; }
+    SC_ACTION actions[] = {{SC_ACTION_RESTART, 5000}, {SC_ACTION_RESTART, 15000}, {SC_ACTION_RESTART, 60000}};
+    SERVICE_FAILURE_ACTIONSW recovery{};
+    recovery.dwResetPeriod = 86400;
+    recovery.cActions = static_cast<DWORD>(sizeof(actions) / sizeof(actions[0]));
+    recovery.lpsaActions = actions;
+    if (!ChangeServiceConfig2W(service, SERVICE_CONFIG_FAILURE_ACTIONS, &recovery)) {
+        const DWORD err = GetLastError();
+        DeleteService(service);
+        CloseServiceHandle(service); CloseServiceHandle(manager);
+        return err == ERROR_ACCESS_DENIED ? ExitCode::AccessDenied : ExitCode::RuntimeError;
+    }
     CloseServiceHandle(service); CloseServiceHandle(manager); std::cout << (json ? "{\"service_state\":\"installed\"}\n" : "Service installed\n"); return ExitCode::Ok;
 }
 ExitCode UninstallWindowsService(bool json) {

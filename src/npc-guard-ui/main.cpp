@@ -93,6 +93,7 @@ struct StatusSnapshot {
     std::wstring events_4625_enabled_user;
     std::wstring skipped_ambiguous;
     std::wstring micro_status, scan_status, scan_counts, scan_bans;
+    std::wstring slow_auth_bans, slow_scan_bans, dist_scan_bans, scan_storm, watched_subnets;
 };
 
 static const char* kConfigKeys[23] = {
@@ -112,7 +113,9 @@ static const wchar_t* kConfigLabels[23] = {
     L"首次封禁时长 (小时)", L"二次封禁时长 (天)", L"最长封禁时长 (天)",
     L"复发累加窗口 (小时)", L"锁号保护时长 (分钟)", L"DDNS 域名 (逗号分隔)",
     L"DDNS 刷新间隔 (秒)", L"启用连接微延迟", L"最小微延迟 (毫秒)",
-    L"最大微延迟 (毫秒)", L"最大微延迟槽位"
+    L"最大微延迟 (毫秒)", L"最大微延迟槽位",
+    L"Scan guard", L"Short connection max (ms)", L"Scan window (s)",
+    L"Scan threshold", L"Scan debounce (ms)", L"Scan ban (hours)"
 };
 
 static const wchar_t* kNavTitles[4] = {
@@ -462,6 +465,11 @@ static void BindStatus(const Reply& r) {
         g_status.scan_status = d.get("scan_guard_enabled").truth() ? L"ON" : L"OFF";
         g_status.scan_counts = JsonVal(d.get("short_conn_total")) + L" / " + JsonVal(d.get("short_conn_ring_overflows"));
         g_status.scan_bans = JsonVal(d.get("scan_bans_total")) + L" / " + JsonVal(d.get("scan_would_ban_total"));
+        g_status.slow_auth_bans = JsonVal(d.get("slow_bans_total"));
+        g_status.slow_scan_bans = JsonVal(d.get("slow_scan_bans_total"));
+        g_status.dist_scan_bans = JsonVal(d.get("dist_scan_bans_total"));
+        g_status.scan_storm = d.get("scan_storm_active").truth() ? L"ON" : L"OFF";
+        g_status.watched_subnets = JsonVal(d.get("watched_subnets_count"));
     }
 
     if (g_elevateBtn) {
@@ -920,7 +928,12 @@ static void PaintPage0(HDC dc, const RECT& rc) {
             {L"私有提交内存", g_status.valid ? g_status.private_commit_mib : L"—"},
             {L"锁号保护状态", g_status.valid ? (g_status.lockout_guard_active ? L"已触发保护" : L"未触发") : L"—"},
             {L"保护到期 UTC", g_status.valid ? g_status.lockout_guard_until_utc : L"—"},
-            {L"诊断到期 UTC", g_status.valid ? g_status.diag_until_utc : L"—"}
+            {L"诊断到期 UTC", g_status.valid ? g_status.diag_until_utc : L"—"},
+            {L"Slow auth bans", g_status.valid ? g_status.slow_auth_bans : L"\u2014"},
+            {L"Slow scan bans", g_status.valid ? g_status.slow_scan_bans : L"\u2014"},
+            {L"Distributed bans", g_status.valid ? g_status.dist_scan_bans : L"\u2014"},
+            {L"Scan storm", g_status.valid ? g_status.scan_storm : L"\u2014"},
+            {L"Watched subnets", g_status.valid ? g_status.watched_subnets : L"\u2014"}
         };
         std::vector<std::pair<std::wstring, std::wstring>> evtRows = {
             {L"事件 131 (连接建立)", g_status.valid ? g_status.events_131_total : L"—"},

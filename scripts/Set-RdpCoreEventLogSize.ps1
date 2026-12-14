@@ -2,8 +2,8 @@ param(
     [Parameter(Mandatory = $false)]
     [ValidateSet('Status', 'Expand', 'Restore')]
     [string]$Action = 'Status',
-    [ValidateRange(4, 64)]
-    [int]$TargetMiB = 16,
+    [ValidateRange(4, 128)]
+    [int]$TargetMiB = 32,
     [string]$BackupPath = (Join-Path (Split-Path $PSScriptRoot -Parent) 'rdpcorets_maxsize.backup.json')
 )
 

@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <cstring>
 #include <optional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -88,7 +89,7 @@ struct GuardConfig {
     uint32_t first_ban_hours = 24;
     uint32_t second_ban_days = 7;
     uint32_t max_ban_days = 90;
-    uint32_t recurrence_window_hours = 24;
+    uint32_t recurrence_window_hours = 168;
     uint32_t lockout_guard_minutes = 30;
     std::vector<std::string> static_whitelist;
     std::vector<std::string> ddns_whitelist_domains;
@@ -100,9 +101,27 @@ struct GuardConfig {
     bool scan_guard_enabled = false;
     uint32_t scan_short_conn_max_ms = 3000;
     uint32_t scan_window_seconds = 60;
-    uint32_t scan_threshold_count = 8;
+    uint32_t scan_threshold_count = 4;
     uint32_t scan_debounce_ms = 250;
-    uint32_t scan_ban_hours = 6;
+    uint32_t scan_ban_hours = 24;
+    bool slow_auth_guard_enabled = true;
+    uint32_t slow_auth_window_hours = 24;
+    uint32_t slow_auth_threshold_strikes = 5;
+    uint32_t slow_auth_ban_hours = 24;
+    bool slow_scan_guard_enabled = true;
+    uint32_t slow_scan_window_hours = 24;
+    uint32_t slow_scan_threshold_count = 3;
+    uint32_t slow_scan_ban_hours = 24;
+    uint32_t slow_scan_grace_ms = 5000;
+    bool dist_scan_guard_enabled = true;
+    uint32_t dist_subnet_window_minutes = 30;
+    uint32_t dist_subnet_unique_ips = 3;
+    uint32_t dist_subnet_watch_hours = 24;
+    uint32_t dist_subnet_ban_hours = 24;
+    uint32_t dist_storm_window_seconds = 60;
+    uint32_t dist_storm_unique_ips = 10;
+    uint32_t dist_storm_hold_minutes = 15;
+    uint32_t dist_storm_ip_threshold = 2;
 };
 
 struct BanRecord {
@@ -151,6 +170,14 @@ struct StatusSnapshot {
     uint64_t scan_would_ban_total = 0;
 };
 
+constexpr size_t kMaxSlowAuthIps = 4096;
+constexpr size_t kMaxSlowTimestampsPerIp = 16;
+constexpr size_t kMaxSlowScanIps = 4096;
+constexpr size_t kMaxDistSubnetBuckets = 2048;
+constexpr size_t kMaxDistSubnetIpsPerBucket = 16;
+constexpr size_t kMaxWatchedScanSubnets = 1024;
+constexpr size_t kMaxDistStormIps = 4096;
+
 struct PersistedState {
     uint32_t version = 1;
     int64_t saved_at_utc = 0;
@@ -159,6 +186,9 @@ struct PersistedState {
     int64_t lockout_guard_until_utc = 0;
     std::vector<BanRecord> active_bans;
     std::vector<RecurrenceRecord> recurrences;
+    std::map<std::string, std::vector<int64_t>> slow_auth_strikes;
+    std::map<std::string, std::vector<int64_t>> slow_scan_pulses;
+    std::map<std::string, int64_t> watched_scan_subnets;
 };
 
 // Utility functions implemented in common/types.cpp

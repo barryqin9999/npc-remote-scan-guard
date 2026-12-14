@@ -6,6 +6,7 @@
 
 #include <atomic>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -52,6 +53,9 @@ private:
     bool has_suffix_ = false;
     bool sandbox_mode_ = false;
     std::atomic<bool> running_{false};
+    HANDLE stop_event_ = nullptr;
+    HANDLE active_pipe_ = INVALID_HANDLE_VALUE;
+    std::mutex pipe_mutex_;
     std::thread worker_;
 };
 

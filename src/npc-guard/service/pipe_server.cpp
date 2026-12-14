@@ -68,6 +68,38 @@ bool WriteFrame(HANDLE pipe, const std::string& text) {
     unsigned char header[4] = {static_cast<unsigned char>(n), static_cast<unsigned char>(n >> 8), static_cast<unsigned char>(n >> 16), static_cast<unsigned char>(n >> 24)};
     return Transfer(pipe, header, 4, true) && Transfer(pipe, const_cast<char*>(text.data()), n, true);
 }
+bool AsyncTransfer(HANDLE pipe, HANDLE stop, void* buffer, DWORD size, bool write) {
+    auto* p = static_cast<unsigned char*>(buffer);
+    while (size) {
+        OVERLAPPED ov{};
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!ov.hEvent) return false;
+        DWORD done = 0;
+        BOOL ok = write ? WriteFile(pipe, p, size, &done, &ov) : ReadFile(pipe, p, size, &done, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            HANDLE events[] = {ov.hEvent, stop};
+            if (WaitForMultipleObjects(2, events, FALSE, 3000) == WAIT_OBJECT_0) ok = GetOverlappedResult(pipe, &ov, &done, FALSE);
+            else { CancelIoEx(pipe, &ov); GetOverlappedResult(pipe, &ov, &done, TRUE); ok = FALSE; }
+        }
+        CloseHandle(ov.hEvent);
+        if (!ok || !done) return false;
+        p += done; size -= done;
+    }
+    return true;
+}
+bool AsyncReadFrame(HANDLE pipe, HANDLE stop, std::string& text) {
+    unsigned char h[4]{};
+    if (!AsyncTransfer(pipe, stop, h, 4, false)) return false;
+    const uint32_t n = static_cast<uint32_t>(h[0]) | (static_cast<uint32_t>(h[1]) << 8) | (static_cast<uint32_t>(h[2]) << 16) | (static_cast<uint32_t>(h[3]) << 24);
+    if (!n || n > 1048576) return false;
+    text.resize(n); return AsyncTransfer(pipe, stop, text.data(), n, false);
+}
+bool AsyncWriteFrame(HANDLE pipe, HANDLE stop, const std::string& text) {
+    if (text.empty() || text.size() > 1048576) return false;
+    const auto n = static_cast<uint32_t>(text.size());
+    unsigned char h[4] = {static_cast<unsigned char>(n), static_cast<unsigned char>(n >> 8), static_cast<unsigned char>(n >> 16), static_cast<unsigned char>(n >> 24)};
+    return AsyncTransfer(pipe, stop, h, 4, true) && AsyncTransfer(pipe, stop, const_cast<char*>(text.data()), n, true);
+}
 std::string List(const std::vector<std::string>& entries) {
     std::string s = "["; for (const auto& e : entries) { if (s.size() > 1) s += ','; s += Quote(e); } return s + ']';
 }
@@ -80,27 +112,18 @@ AdminPipeServer::AdminPipeServer(GuardEngine& engine, GuardLogger& logger, Reloa
 AdminPipeServer::~AdminPipeServer() { Stop(); }
 bool AdminPipeServer::Start(const std::wstring& suffix, bool sandbox, std::string& err) {
     if (running_.exchange(true)) { err = "Pipe already running"; return false; }
+    stop_event_ = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (!stop_event_) { running_ = false; err = "Cannot create pipe stop event"; return false; }
     pipe_name_ = L"\\\\.\\pipe\\NpcGuardAdmin" + suffix; has_suffix_ = !suffix.empty(); sandbox_mode_ = sandbox;
-    try { worker_ = std::thread(&AdminPipeServer::ServerLoop, this); } catch (...) { running_ = false; err = "Cannot start pipe thread"; return false; }
+    try { worker_ = std::thread(&AdminPipeServer::ServerLoop, this); } catch (...) { running_ = false; CloseHandle(stop_event_); stop_event_ = nullptr; err = "Cannot start pipe thread"; return false; }
     return true;
 }
 void AdminPipeServer::Stop() noexcept {
     running_ = false;
-    if (worker_.joinable()) {
-        // Wake ConnectNamedPipe with a dummy client open and cancel any pending synchronous I/O.
-        for (int i = 0; i < 5; ++i) {
-            CancelSynchronousIo(worker_.native_handle());
-            HANDLE wake = CreateFileW(pipe_name_.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING,
-                                      SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS, nullptr);
-            if (wake != INVALID_HANDLE_VALUE) {
-                CloseHandle(wake);
-                break;
-            }
-            if (WaitForSingleObject(worker_.native_handle(), 20) == WAIT_OBJECT_0) break;
-        }
-        CancelSynchronousIo(worker_.native_handle());
-        worker_.join();
-    }
+    if (stop_event_) SetEvent(stop_event_);
+    { const std::lock_guard lock(pipe_mutex_); if (active_pipe_ != INVALID_HANDLE_VALUE) CancelIoEx(active_pipe_, nullptr); }
+    if (worker_.joinable()) worker_.join();
+    if (stop_event_) { CloseHandle(stop_event_); stop_event_ = nullptr; }
 }
 void AdminPipeServer::ServerLoop() {
     PSECURITY_DESCRIPTOR descriptor = nullptr;
@@ -108,33 +131,47 @@ void AdminPipeServer::ServerLoop() {
     const bool secured = ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &descriptor, nullptr) != FALSE;
     if (!secured && !has_suffix_) { running_ = false; return; }
     SECURITY_ATTRIBUTES security{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
-    const DWORD open_mode = PIPE_ACCESS_DUPLEX | (has_suffix_ ? 0U : FILE_FLAG_FIRST_PIPE_INSTANCE);
+    const DWORD open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | (has_suffix_ ? 0U : FILE_FLAG_FIRST_PIPE_INSTANCE);
     HANDLE pipe = CreateNamedPipeW(pipe_name_.c_str(), open_mode, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 8, 65536, 65536, 0, secured ? &security : nullptr);
     if (pipe == INVALID_HANDLE_VALUE && has_suffix_ && secured && GetLastError() == ERROR_ACCESS_DENIED)
         pipe = CreateNamedPipeW(pipe_name_.c_str(), open_mode, PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 8, 65536, 65536, 0, nullptr);
     if (pipe != INVALID_HANDLE_VALUE) {
+        { const std::lock_guard lock(pipe_mutex_); active_pipe_ = pipe; }
         while (running_) {
-            const bool connected = ConnectNamedPipe(pipe, nullptr) || GetLastError() == ERROR_PIPE_CONNECTED;
+            OVERLAPPED ov{}; ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            if (!ov.hEvent) break;
+            BOOL connected = ConnectNamedPipe(pipe, &ov);
+            if (!connected) {
+                const DWORD error = GetLastError();
+                if (error == ERROR_PIPE_CONNECTED) connected = TRUE;
+                else if (error == ERROR_IO_PENDING) {
+                    HANDLE events[] = {ov.hEvent, stop_event_};
+                    if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0) { DWORD done = 0; connected = GetOverlappedResult(pipe, &ov, &done, FALSE); }
+                    else { DWORD done = 0; CancelIoEx(pipe, &ov); GetOverlappedResult(pipe, &ov, &done, TRUE); }
+                }
+            }
+            CloseHandle(ov.hEvent);
             if (connected && running_) {
                 std::string request;
-                if (ReadFrame(pipe, request)) {
+                if (AsyncReadFrame(pipe, stop_event_, request)) {
                     const PipeResponse response = HandleRequest(request);
                     const std::string body = "{\"ok\":" + std::string(response.ok ? "true" : "false") + ",\"code\":" + std::to_string(static_cast<int>(response.code)) + ",\"error\":" + Quote(response.error) + ",\"data\":" + response.data_json + '}';
-                    if (WriteFrame(pipe, body)) {
-                        FlushFileBuffers(pipe);
+                    if (AsyncWriteFrame(pipe, stop_event_, body)) {
+                        unsigned char ignored = 0;
+                        AsyncTransfer(pipe, stop_event_, &ignored, 1, false);
                     }
                 }
             }
             DisconnectNamedPipe(pipe);
         }
-        CloseHandle(pipe);
+        { const std::lock_guard lock(pipe_mutex_); active_pipe_ = INVALID_HANDLE_VALUE; CloseHandle(pipe); }
     }
     if (descriptor) LocalFree(descriptor);
 }
 
 PipeResponse AdminPipeServer::HandleRequest(const std::string& json) {
     const std::string cmd = StringField(json, "cmd"); const auto utc = QueryUtcEpochSec(); const auto qpc = QueryQpcNow();
-    if (engine_.IsDegradedReadOnly() && (cmd == "mode" || cmd == "whitelist.add" || cmd == "whitelist.remove" || cmd == "config.update")) return Failure(ExitCode::DegradedReadOnly, "Read-only degraded mode");
+    if (engine_.IsDegradedReadOnly() && (cmd == "unban" || cmd == "mode" || cmd == "whitelist.add" || cmd == "whitelist.remove" || cmd == "config.update" || cmd == "config.reload")) return Failure(ExitCode::DegradedReadOnly, "Read-only degraded mode");
     if (cmd == "status") {
         const auto x = engine_.GetStatus(utc, qpc); const auto c = engine_.GetConfig(); std::ostringstream s;
         s << "{\"mode\":" << Quote(ModeToString(x.mode)) << ",\"uptime_sec\":" << x.uptime_sec << ",\"lockout_guard_active\":" << (x.lockout_guard_active ? "true" : "false")
@@ -152,7 +189,10 @@ PipeResponse AdminPipeServer::HandleRequest(const std::string& json) {
           << ",\"scan_threshold_count\":" << c.scan_threshold_count << ",\"scan_debounce_ms\":" << c.scan_debounce_ms
           << ",\"scan_ban_hours\":" << c.scan_ban_hours << ",\"short_conn_total\":" << x.short_conn_total
           << ",\"short_conn_ring_overflows\":" << x.short_conn_ring_overflows << ",\"scan_bans_total\":" << x.scan_bans_total
-          << ",\"scan_would_ban_total\":" << x.scan_would_ban_total << '}'; return Success(s.str());
+          << ",\"scan_would_ban_total\":" << x.scan_would_ban_total
+          << ",\"slow_bans_total\":" << x.slow_bans_total << ",\"slow_scan_bans_total\":" << x.slow_scan_bans_total
+          << ",\"dist_scan_bans_total\":" << x.dist_scan_bans_total << ",\"scan_storm_active\":" << (x.scan_storm_active ? "true" : "false")
+          << ",\"watched_subnets_count\":" << x.watched_subnets_count << '}'; return Success(s.str());
     }
     if (cmd == "bans.list") {
         const auto bans = engine_.ListActiveBans(utc, qpc); std::ostringstream s; s << "{\"bans\":[";
@@ -175,6 +215,7 @@ PipeResponse AdminPipeServer::HandleRequest(const std::string& json) {
         GuardConfig next_cfg = engine_.GetConfig();
         const auto res = ValidateConfigJsonObject(args_obj, next_cfg);
         if (!res.valid) return Failure(ExitCode::InvalidArgsOrConfig, res.errors.empty() ? "Invalid config" : res.errors.front());
+        if (engine_.IsDegradedReadOnly()) return Failure(ExitCode::DegradedReadOnly, "Read-only degraded mode");
         std::string err;
         engine_.SetConfigSaveCandidate(&next_cfg);
         const bool saved = on_save_cfg_ && on_save_cfg_(err);
@@ -192,8 +233,9 @@ PipeResponse AdminPipeServer::HandleRequest(const std::string& json) {
     if (cmd == "test.inject" && sandbox_mode_) { const auto event = StringField(json, "event"); const auto id = StringField(json, "activity_id"); const auto record = NumberField<uint64_t>(json, "record_id"); const auto when = NumberField<int64_t>(json, "now_utc"); const auto tick = NumberField<uint64_t>(json, "event_qpc");
         if (event == "131") engine_.OnEvent131(id, static_cast<uint16_t>(NumberField<uint32_t>(json, "local_port")), tick, record);
         else if (event == "140") engine_.OnEvent140(id, tick, when, record);
-        else if (event == "4740") engine_.OnEvent4740(StringField(json, "username"), when, tick, record);
-        else if (event == "4625") engine_.OnEvent4625(StringField(json, "username"), NumberField<uint32_t>(json, "sub_status"), BoolField(json, "enabled_user"), when, tick, record);
+        else if (event == "21" || event == "25") engine_.OnEventSessionSuccess(id, tick, when, record);
+        else if (event == "4740") engine_.OnEvent4740(StringField(json, "username"), when, tick, record, NumberField<int64_t>(json, "event_utc"));
+        else if (event == "4625") engine_.OnEvent4625(StringField(json, "username"), NumberField<uint32_t>(json, "sub_status"), BoolField(json, "enabled_user"), when, tick, record, NumberField<uint32_t>(json, "status"), NumberField<int64_t>(json, "event_utc"));
         else if (event == "tick") engine_.Tick(when, tick); else return Failure(ExitCode::InvalidArgsOrConfig, "Invalid event"); return Success("{\"injected\":true}"); }
     return Failure(ExitCode::InvalidArgsOrConfig, "Unknown command");
 }

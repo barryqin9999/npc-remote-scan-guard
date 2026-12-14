@@ -1,6 +1,7 @@
 #include "state_store.hpp"
 
 #include <atomic>
+#include <algorithm>
 #include <charconv>
 #include <map>
 #include <sstream>
@@ -83,18 +84,31 @@ bool ReadFileText(const std::wstring& path, std::string& text, DWORD& error) {
     if (ok) { text.resize(static_cast<size_t>(size.QuadPart)); DWORD got = 0; ok = ReadFile(f, text.data(), static_cast<DWORD>(text.size()), &got, nullptr) && got == text.size(); }
     error = ok ? ERROR_SUCCESS : GetLastError(); CloseHandle(f); return ok;
 }
-bool AtomicWrite(const std::wstring& path, const std::string& data, std::string& err) {
+bool AtomicWrite(const std::wstring& path, const std::string& data, std::string& err, bool* out_retried) {
+    if (out_retried) *out_retried = false;
     static std::atomic<uint64_t> tmp_seq{0};
-    const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto seq = tmp_seq.fetch_add(1, std::memory_order_relaxed) + 1;
     const std::wstring tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(seq);
-    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    if (f == INVALID_HANDLE_VALUE) { err = "CreateFile failed: " + std::to_string(GetLastError()); return false; }
-    DWORD written = 0; bool ok = data.size() <= MAXDWORD && WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) && written == data.size() && FlushFileBuffers(f);
-    DWORD error = ok ? ERROR_SUCCESS : GetLastError();
-    if (!CloseHandle(f) && ok) { ok = false; error = GetLastError(); }
-    if (ok && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { ok = false; error = GetLastError(); }
-    if (!ok) { DeleteFileW(tmp.c_str()); err = "Atomic write failed: " + std::to_string(error); }
-    return ok;
+    constexpr DWORD delays[] = {50, 150, 300};
+    DWORD error = ERROR_SUCCESS;
+    for (size_t attempt = 0; attempt <= 3; ++attempt) {
+        HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        bool ok = f != INVALID_HANDLE_VALUE;
+        if (!ok) error = GetLastError();
+        if (ok) {
+            DWORD written = 0;
+            if (data.size() > MAXDWORD) { ok = false; error = ERROR_FILE_TOO_LARGE; }
+            else if (!WriteFile(f, data.data(), static_cast<DWORD>(data.size()), &written, nullptr) || written != data.size()) { ok = false; error = GetLastError(); }
+            else if (!FlushFileBuffers(f)) { ok = false; error = GetLastError(); }
+            if (!CloseHandle(f) && ok) { ok = false; error = GetLastError(); }
+            if (ok && !MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) { ok = false; error = GetLastError(); }
+            if (!ok) DeleteFileW(tmp.c_str());
+        }
+        if (ok) { if (out_retried) *out_retried = attempt != 0; return true; }
+        if (attempt == 3 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) break;
+        Sleep(delays[attempt]);
+    }
+    err = "Atomic write failed: " + std::to_string(error); return false;
 }
 std::string Quote(const std::string& s) { return "\"" + JsonEscape(s) + "\""; }
 std::string Strings(const std::vector<std::string>& v) {
@@ -126,11 +140,32 @@ ConfigValidationResult ValidateConfigJsonObject(const std::string& text, GuardCo
     num("micro_delay_max_ms", cfg.micro_delay_max_ms, 0, 2000); num("micro_delay_max_slots", cfg.micro_delay_max_slots, 0, 32);
     num("scan_short_conn_max_ms", cfg.scan_short_conn_max_ms, 100, 60000);
     num("scan_window_seconds", cfg.scan_window_seconds, 10, 3600);
-    num("scan_threshold_count", cfg.scan_threshold_count, 3, 200);
+    num("scan_threshold_count", cfg.scan_threshold_count, 2, 200);
     num("scan_debounce_ms", cfg.scan_debounce_ms, 0, 5000);
     num("scan_ban_hours", cfg.scan_ban_hours, 1, 720);
     if (static_cast<uint64_t>(cfg.scan_ban_hours) > static_cast<uint64_t>(cfg.max_ban_days) * 24) fail("scan_ban_hours");
     if (auto p = Field(root, "scan_guard_enabled")) { if (p->kind != Json::Kind::Bool) fail("scan_guard_enabled"); else cfg.scan_guard_enabled = p->text == "true"; }
+    num("slow_auth_window_hours", cfg.slow_auth_window_hours, 1, 720);
+    num("slow_auth_threshold_strikes", cfg.slow_auth_threshold_strikes, 2, 1000);
+    num("slow_auth_ban_hours", cfg.slow_auth_ban_hours, 1, 720);
+    num("slow_scan_window_hours", cfg.slow_scan_window_hours, 1, 720);
+    num("slow_scan_threshold_count", cfg.slow_scan_threshold_count, 2, 100);
+    num("slow_scan_ban_hours", cfg.slow_scan_ban_hours, 1, 720);
+    num("slow_scan_grace_ms", cfg.slow_scan_grace_ms, 0, 30000);
+    num("dist_subnet_window_minutes", cfg.dist_subnet_window_minutes, 1, 1440);
+    num("dist_subnet_unique_ips", cfg.dist_subnet_unique_ips, 2, 64);
+    num("dist_subnet_watch_hours", cfg.dist_subnet_watch_hours, 1, 168);
+    num("dist_subnet_ban_hours", cfg.dist_subnet_ban_hours, 1, 720);
+    num("dist_storm_window_seconds", cfg.dist_storm_window_seconds, 10, 600);
+    num("dist_storm_unique_ips", cfg.dist_storm_unique_ips, 3, 500);
+    num("dist_storm_hold_minutes", cfg.dist_storm_hold_minutes, 1, 120);
+    num("dist_storm_ip_threshold", cfg.dist_storm_ip_threshold, 1, 10);
+    if (auto p = Field(root, "slow_auth_guard_enabled")) { if (p->kind != Json::Kind::Bool) fail("slow_auth_guard_enabled"); else cfg.slow_auth_guard_enabled = p->text == "true"; }
+    if (auto p = Field(root, "slow_scan_guard_enabled")) { if (p->kind != Json::Kind::Bool) fail("slow_scan_guard_enabled"); else cfg.slow_scan_guard_enabled = p->text == "true"; }
+    if (auto p = Field(root, "dist_scan_guard_enabled")) { if (p->kind != Json::Kind::Bool) fail("dist_scan_guard_enabled"); else cfg.dist_scan_guard_enabled = p->text == "true"; }
+    if (static_cast<uint64_t>(cfg.slow_auth_ban_hours) > static_cast<uint64_t>(cfg.max_ban_days) * 24) fail("slow_auth_ban_hours");
+    if (static_cast<uint64_t>(cfg.slow_scan_ban_hours) > static_cast<uint64_t>(cfg.max_ban_days) * 24) fail("slow_scan_ban_hours");
+    if (static_cast<uint64_t>(cfg.dist_subnet_ban_hours) > static_cast<uint64_t>(cfg.max_ban_days) * 24) fail("dist_subnet_ban_hours");
     if (cfg.micro_delay_min_ms > cfg.micro_delay_max_ms) fail("micro_delay_min_ms");
     if (auto p = Field(root, "micro_delay_enabled")) { if (p->kind != Json::Kind::Bool) fail("micro_delay_enabled"); else cfg.micro_delay_enabled = p->text == "true"; }
     if (auto p = Field(root, "static_whitelist")) { if (!ReadStrings(p, cfg.static_whitelist)) fail("static_whitelist"); else for (const auto& entry : cfg.static_whitelist) { CidrEntry cidr; if (!ParseCidr(entry, cidr)) fail("static_whitelist"); } }
@@ -165,15 +200,33 @@ std::string SerializeConfigJson(const GuardConfig& c) {
       << ",\"scan_window_seconds\":" << c.scan_window_seconds
       << ",\"scan_threshold_count\":" << c.scan_threshold_count
       << ",\"scan_debounce_ms\":" << c.scan_debounce_ms
-      << ",\"scan_ban_hours\":" << c.scan_ban_hours << "}";
+      << ",\"scan_ban_hours\":" << c.scan_ban_hours
+      << ",\"slow_auth_guard_enabled\":" << (c.slow_auth_guard_enabled ? "true" : "false")
+      << ",\"slow_auth_window_hours\":" << c.slow_auth_window_hours
+      << ",\"slow_auth_threshold_strikes\":" << c.slow_auth_threshold_strikes
+      << ",\"slow_auth_ban_hours\":" << c.slow_auth_ban_hours
+      << ",\"slow_scan_guard_enabled\":" << (c.slow_scan_guard_enabled ? "true" : "false")
+      << ",\"slow_scan_window_hours\":" << c.slow_scan_window_hours
+      << ",\"slow_scan_threshold_count\":" << c.slow_scan_threshold_count
+      << ",\"slow_scan_ban_hours\":" << c.slow_scan_ban_hours
+      << ",\"slow_scan_grace_ms\":" << c.slow_scan_grace_ms
+      << ",\"dist_scan_guard_enabled\":" << (c.dist_scan_guard_enabled ? "true" : "false")
+      << ",\"dist_subnet_window_minutes\":" << c.dist_subnet_window_minutes
+      << ",\"dist_subnet_unique_ips\":" << c.dist_subnet_unique_ips
+      << ",\"dist_subnet_watch_hours\":" << c.dist_subnet_watch_hours
+      << ",\"dist_subnet_ban_hours\":" << c.dist_subnet_ban_hours
+      << ",\"dist_storm_window_seconds\":" << c.dist_storm_window_seconds
+      << ",\"dist_storm_unique_ips\":" << c.dist_storm_unique_ips
+      << ",\"dist_storm_hold_minutes\":" << c.dist_storm_hold_minutes
+      << ",\"dist_storm_ip_threshold\":" << c.dist_storm_ip_threshold << "}";
     return s.str();
 }
 
-bool SaveConfigAtomic(const std::wstring& path, const GuardConfig& c, std::string& err) {
-    return AtomicWrite(path, SerializeConfigJson(c) + "\n", err);
+bool SaveConfigAtomic(const std::wstring& path, const GuardConfig& c, std::string& err, bool* out_retried) {
+    return AtomicWrite(path, SerializeConfigJson(c) + "\n", err, out_retried);
 }
 
-bool SaveStateAtomic(const std::wstring& path, const PersistedState& state, std::string& err) {
+bool SaveStateAtomic(const std::wstring& path, const PersistedState& state, std::string& err, bool* out_retried) {
     std::ostringstream s; s << "{\"version\":" << state.version << ",\"saved_at_utc\":" << state.saved_at_utc
       << ",\"rdp_last_record_id\":" << state.rdp_last_record_id << ",\"sec_last_record_id\":" << state.sec_last_record_id
       << ",\"lockout_guard_until_utc\":" << state.lockout_guard_until_utc << ",\"active_bans\":[";
@@ -184,7 +237,21 @@ bool SaveStateAtomic(const std::wstring& path, const PersistedState& state, std:
     s << "],\"recurrences\":[";
     for (size_t i = 0; i < state.recurrences.size(); ++i) { const auto& r = state.recurrences[i]; if (i) s << ',';
         s << "{\"ip\":" << Quote(FormatNormalizedIp(r.ip)) << ",\"level\":" << r.level << ",\"window_until_utc\":" << r.window_until_utc << '}'; }
-    s << "]}\n"; return AtomicWrite(path, s.str(), err);
+    s << "]";
+    auto write_times = [&](const char* name, const auto& entries, size_t limit) {
+        std::vector<std::pair<std::string, std::vector<int64_t>>> sorted(entries.begin(), entries.end());
+        for (auto& entry : sorted) { std::sort(entry.second.begin(), entry.second.end()); if (entry.second.size() > 1000) entry.second.erase(entry.second.begin(), entry.second.end() - 1000); }
+        std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) { return (a.second.empty() ? INT64_MIN : a.second.back()) > (b.second.empty() ? INT64_MIN : b.second.back()); });
+        s << ",\"" << name << "\":{"; size_t count = 0;
+        for (const auto& entry : sorted) { if (count == limit) break; if (count++) s << ','; s << Quote(entry.first) << ":["; for (size_t i = 0; i < entry.second.size(); ++i) { if (i) s << ','; s << entry.second[i]; } s << ']'; } s << '}';
+    };
+    write_times("slow_auth_strikes", state.slow_auth_strikes, kMaxSlowAuthIps);
+    write_times("slow_scan_pulses", state.slow_scan_pulses, kMaxSlowScanIps);
+    std::vector<std::pair<std::string, int64_t>> watched(state.watched_scan_subnets.begin(), state.watched_scan_subnets.end());
+    std::sort(watched.begin(), watched.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+    s << ",\"watched_scan_subnets\":{"; size_t count = 0;
+    for (const auto& entry : watched) { if (count == kMaxWatchedScanSubnets) break; if (count++) s << ','; s << Quote(entry.first) << ':' << entry.second; }
+    s << "}}\n"; return AtomicWrite(path, s.str(), err, out_retried);
 }
 
 bool LoadState(const std::wstring& path, PersistedState& out, bool& existed, std::string& err) {
@@ -208,6 +275,21 @@ bool LoadState(const std::wstring& path, PersistedState& out, bool& existed, std
         if (item.kind != Json::Kind::Object || !ip || ip->kind != Json::Kind::String || !ParseNormalizedIp(ip->text, r.ip) ||
             !Number(Field(item, "level"), r.level) || !Number(Field(item, "window_until_utc"), r.window_until_utc)) { err = "Invalid recurrence"; return false; }
         state.recurrences.push_back(r);
+    }
+    auto read_times = [&](const char* name, auto& entries) {
+        const auto* field = Field(j, name); if (!field) return true;
+        if (field->kind != Json::Kind::Object) return false;
+        for (const auto& entry : field->object) {
+            if (entry.second.kind != Json::Kind::Array) return false;
+            std::vector<int64_t> times; for (const auto& value : entry.second.array) { int64_t t = 0; if (!Number(&value, t)) return false; times.push_back(t); }
+            entries.emplace(entry.first, std::move(times));
+        }
+        return true;
+    };
+    if (!read_times("slow_auth_strikes", state.slow_auth_strikes) || !read_times("slow_scan_pulses", state.slow_scan_pulses)) { err = "Invalid slow state"; return false; }
+    if (const auto* watched = Field(j, "watched_scan_subnets")) {
+        if (watched->kind != Json::Kind::Object) { err = "Invalid watched subnets"; return false; }
+        for (const auto& entry : watched->object) { int64_t expiry = 0; if (!Number(&entry.second, expiry)) { err = "Invalid subnet expiry"; return false; } state.watched_scan_subnets.emplace(entry.first, expiry); }
     }
     out = std::move(state); return true;
 }
